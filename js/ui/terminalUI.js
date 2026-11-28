@@ -1463,20 +1463,22 @@ export class TerminalUI {
     };
 
     const populateForm = (s) => {
-      if (inputMargin) inputMargin.value = s.marginUSD || 20;
-      if (selectLeverage) selectLeverage.value = String(s.leverage || 20);
-      if (selectMaxTrades) selectMaxTrades.value = String(s.maxTrades || 2);
-      if (inputConfluence) {
+      if (inputMargin && document.activeElement !== inputMargin) inputMargin.value = s.marginUSD ?? 20;
+      if (selectLeverage && document.activeElement !== selectLeverage) selectLeverage.value = String(s.leverage || 20);
+      if (selectMaxTrades && document.activeElement !== selectMaxTrades) selectMaxTrades.value = String(s.maxTrades || 2);
+      if (inputConfluence && document.activeElement !== inputConfluence) {
         inputConfluence.value = String(s.minConfluence || 75);
         if (labelConfluence) labelConfluence.textContent = `${inputConfluence.value}%`;
         if (badgeConfluence) badgeConfluence.textContent = `≥ ${inputConfluence.value}% Grade ${inputConfluence.value >= 85 ? 'A+' : inputConfluence.value >= 75 ? 'A' : 'B'}`;
       }
-      if (selectMinRR) selectMinRR.value = Number(s.minRR || 2.0).toFixed(1);
-      if (switchEventShield) switchEventShield.checked = s.eventShieldEnabled !== false;
+      if (selectMinRR && document.activeElement !== selectMinRR) selectMinRR.value = Number(s.minRR || 2.0).toFixed(1);
+      if (switchEventShield && document.activeElement !== switchEventShield) switchEventShield.checked = s.eventShieldEnabled !== false;
     };
 
     window.addEventListener('autopilot-settings-synced', (e) => {
-      if (e?.detail) populateForm({ ...RECOMMENDED_SETTINGS, ...e.detail });
+      const isModalOpen = autopilotSettingsModal &&
+        (autopilotSettingsModal.classList.contains('open') || autopilotSettingsModal.style.display === 'flex');
+      if (e?.detail && !isModalOpen) populateForm({ ...RECOMMENDED_SETTINGS, ...e.detail });
       updateAutoPilotUI(this.autoPilotEnabled);
     });
 
@@ -1526,15 +1528,30 @@ export class TerminalUI {
       }
     });
 
+    if (inputMargin) {
+      inputMargin.addEventListener('input', () => {
+        // Keep only digits and a single decimal separator so mobile/desktop numeric entry stays clean
+        const cleaned = inputMargin.value
+          .replace(/,/g, '.')
+          .replace(/[^0-9.]/g, '')
+          .replace(/(\..*)\./g, '$1');
+        if (cleaned !== inputMargin.value) {
+          inputMargin.value = cleaned;
+        }
+      });
+    }
+
     if (btnApplyRecommended) {
       btnApplyRecommended.addEventListener('click', () => {
+        if (inputMargin && document.activeElement === inputMargin) inputMargin.blur();
         populateForm(RECOMMENDED_SETTINGS);
-        this.showToast('⭐ SUNDAY Preset Applied', '$20 Margin @ 20x, Max 2 Trades, 75% Conf, 1:3.0 RR, Event Shield ON', 'success');
+        this.showToast('⭐ SUNDAY Preset Applied', '$20 Margin @ 20x, Max 2 Trades, 75% Conf, 1:2.0 RR, Event Shield ON', 'success');
       });
     }
 
     if (btnResetAutopilotSettings) {
       btnResetAutopilotSettings.addEventListener('click', () => {
+        if (inputMargin && document.activeElement === inputMargin) inputMargin.blur();
         populateForm(RECOMMENDED_SETTINGS);
         try {
           localStorage.removeItem('monday_autopilot_settings');
@@ -1545,11 +1562,17 @@ export class TerminalUI {
 
     if (btnSaveAutopilotSettings) {
       btnSaveAutopilotSettings.addEventListener('click', () => {
-        const marginUSD = Math.max(0.1, Math.min(10000, parseFloat(inputMargin?.value || '20')));
+        const rawMargin = parseFloat(String(inputMargin?.value ?? '').replace(/,/g, '.').trim());
+        if (!Number.isFinite(rawMargin) || rawMargin <= 0) {
+          this.showToast('Invalid Margin', 'Please enter a valid Fixed Margin amount (minimum $0.10).', 'warning');
+          inputMargin?.focus();
+          return;
+        }
+        const marginUSD = Math.max(0.1, Math.min(10000, rawMargin));
         const leverage = parseInt(selectLeverage?.value || '20', 10);
         const maxTrades = parseInt(selectMaxTrades?.value || '2', 10);
         const minConfluence = parseInt(inputConfluence?.value || '75', 10);
-        const minRR = parseFloat(selectMinRR?.value || '3.0');
+        const minRR = parseFloat(selectMinRR?.value || '2.0');
         const eventShieldEnabled = !!switchEventShield?.checked;
 
         const newSettings = {

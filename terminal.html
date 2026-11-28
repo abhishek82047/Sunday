@@ -2937,12 +2937,13 @@
               <div class="input-with-affix">
                 <span class="input-affix">$</span>
                 <input 
-                  type="number" 
+                  type="text" 
+                  inputmode="decimal"
+                  autocomplete="off"
+                  spellcheck="false"
                   id="input_autopilot_margin" 
                   class="settings-input" 
-                  min="0.1" 
-                  max="10000" 
-                  step="any" 
+                  placeholder="20"
                   value="20" 
                   required
                 />

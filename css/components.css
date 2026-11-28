@@ -5745,14 +5745,37 @@
 
 .settings-input {
   flex: 1;
+  width: 100%;
+  min-width: 0;
+  min-height: 38px;
   background: transparent;
   border: none;
-  padding: 7px 10px;
+  padding: 8px 10px;
   color: #ffffff;
   font-family: var(--font-mono);
-  font-size: 0.82rem;
+  font-size: 0.92rem;
   font-weight: 700;
   outline: none;
+  pointer-events: auto !important;
+  user-select: text !important;
+  -webkit-user-select: text !important;
+  touch-action: manipulation;
+}
+
+@media (max-width: 900px) {
+  .settings-input {
+    min-height: 44px;
+    font-size: 16px !important;
+    padding: 10px 12px;
+  }
+  .terminal-modal .autopilot-settings-card {
+    max-height: 92dvh !important;
+  }
+  .autopilot-settings-body {
+    max-height: calc(92dvh - 72px) !important;
+    overflow-y: auto !important;
+    -webkit-overflow-scrolling: touch;
+  }
 }
 
 .settings-select {
