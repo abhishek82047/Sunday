@@ -1,3 +1,4 @@
+import { syncPreferences } from './engine/accountPreferences.js';
 import { readTarget, writeTarget, permitsVenue } from './engine/autoPilotTarget.js';
 import { ReversalMonitor } from './paperTrading/reversalMonitor.js';
 import { CryptoAdapter } from './adapters/cryptoAdapter.js';
@@ -72,6 +73,7 @@ export class App {
         if (this.ui && typeof this.ui.updateAutoPilotUI === 'function') {
           this.ui.updateAutoPilotUI(enabled);
         }
+        if (!await this.syncAccountPreferences({ enabled })) return;
         await this.pushSettingsToCloud();
         if (enabled) {
           this.voiceAssistant.speak('Auto-pilot mode activated. Confirmed setups will execute automatically.');
@@ -83,6 +85,7 @@ export class App {
       },
       onSaveAutoPilotSettings: async (newSettings) => {
         if (newSettings) {
+          if (!await this.syncAccountPreferences({ risk: newSettings })) return;
           await this.pushSettingsToCloud(newSettings);
         }
         await this.runFullEvaluation();
@@ -226,10 +229,10 @@ export class App {
         : Math.max(0, this.paperTrader.balance - (liveMetrics.usedMargin || 0));
       this.ui.refreshDerivativesOrderDesk();
     }
-    await this.verifyAutoPilotTarget();
+    await Promise.all([this.syncAccountPreferences(), this.verifyAutoPilotTarget()]);
     this.syncWithSupabaseCloud();
     this.reconcileOfflineTradesWithSupabase().catch(() => { });
-    this.pushSettingsToCloud(this.getAutoPilotSettings()).catch(() => { });
+
     this.paperTrader.auditDowntimeTrades(this.cryptoAdapter).then(resolved => {
       if (resolved && resolved.length > 0) {
         this.updateTradeJournalAndStats();
@@ -263,6 +266,9 @@ export class App {
       this.ui.hideAuthOverlay();
       this.paperTrader.setUser(currentUser.id);
       this.riskEngine.setAccountBalance(this.paperTrader.balance);
+      // 🔁 Restore autopilot & exec-target from cloud on every page load (desktop ↔ mobile sync)
+      this.syncAccountPreferences().catch(e => console.warn('[App] Init preference sync:', e.message));
+      this.verifyAutoPilotTarget().catch(() => {});
     }
 
     // Immediate Synchronous State Sync (Zero-Lag Frame 0 HUD, Open Positions, and Journal Restoration)
@@ -440,11 +446,13 @@ export class App {
       this.isBooting = false;
     }, 6000);
 
+    this.refreshAccountControls();
     // 6. Setup interval for continuous position updates, evaluation & Supabase sync
     setInterval(() => this.runFullEvaluation(), 5000);
     setInterval(() => this.reviewReversals().catch(console.warn), 30000);
     setInterval(() => {
       if (!document.hidden) {
+        this.refreshAccountControls();
         this.syncWithSupabaseCloud(false).catch(() => { });
       }
     }, 15000);
@@ -507,34 +515,12 @@ export class App {
       const cloudSignals = [];
 
       for (const ct of cloudTrades) {
-        if (ct.id.startsWith('AP_TARGET_')) continue;
+        if (ct.id.startsWith('AP_TARGET_') || ct.id.startsWith('AP_PREF_')) continue;
         if (ct.status === 'CONFIG' || ct.id.startsWith('CONFIG_')) {
           if (ct.strategy) {
             try {
               const cloudSet = JSON.parse(ct.strategy);
               if (cloudSet) {
-                // 1. Auto-Pilot Risk Settings
-                const apSettings = cloudSet.autopilotSettings || (cloudSet.riskPerTradePercent !== undefined ? cloudSet : null);
-                if (apSettings) {
-                  const localRaw = localStorage.getItem('monday_autopilot_settings');
-                  const localSet = localRaw ? JSON.parse(localRaw) : null;
-                  const cloudTime = apSettings.updatedAt ? new Date(apSettings.updatedAt).getTime() : 0;
-                  const localTime = localSet?.updatedAt ? new Date(localSet.updatedAt).getTime() : 0;
-                  if (!localSet || cloudTime >= localTime) {
-                    localStorage.setItem('monday_autopilot_settings', JSON.stringify(apSettings));
-                  }
-                }
-                // 2. Master Auto-Pilot Toggle
-                if (cloudSet.autoPilotEnabled !== undefined) {
-                  this.autoPilotEnabled = !!cloudSet.autoPilotEnabled;
-                  localStorage.setItem('monday_auto_pilot', String(this.autoPilotEnabled));
-                  if (this.ui) {
-                    this.ui.autoPilotEnabled = this.autoPilotEnabled;
-                    if (typeof this.ui.updateAutoPilotUI === 'function') {
-                      this.ui.updateAutoPilotUI(this.autoPilotEnabled);
-                    }
-                  }
-                }
                 // 3. Pinned User Watchlist
                 if (Array.isArray(cloudSet.watchlist) && cloudSet.watchlist.length > 0) {
                   localStorage.setItem('monday_user_watchlist', JSON.stringify(cloudSet.watchlist));
@@ -1112,6 +1098,46 @@ export class App {
     return true;
   }
 
+  refreshAccountControls() {
+    void this.syncAccountPreferences();
+    void this.verifyAutoPilotTarget();
+  }
+
+  syncAccountPreferences(edits = {}) {
+    const user = this.authManager.getUserId();
+    const pendingKey = 'sunday_pending_controls_' + user;
+    if (Object.keys(edits).length) {
+      const pending = JSON.parse(localStorage.getItem(pendingKey) || '{}');
+      localStorage.setItem(pendingKey, JSON.stringify({ ...pending, ...edits }));
+    }
+    const run = async () => {
+      if (user !== this.authManager.getUserId()) return false;
+      const cfg = window.MONDAY_SUPABASE_CONFIG;
+      const token = await this.authManager.getAuthToken();
+      if (!cfg?.url || (user !== 'guest_autopilot' && (!token || token === cfg.anonKey))) return false;
+      const pending = localStorage.getItem(pendingKey);
+      const saved = await syncPreferences(cfg.url, { apikey: cfg.anonKey, Authorization: 'Bearer ' + (token || cfg.anonKey) },
+        user, { enabled: this.autoPilotEnabled, risk: this.getAutoPilotSettings(),
+          manual: localStorage.getItem('sunday_exec_target_v1') || 'website' }, JSON.parse(pending || '{}'));
+      if (user !== this.authManager.getUserId() || pending !== localStorage.getItem(pendingKey)) return false;
+      localStorage.removeItem(pendingKey);
+      localStorage.setItem('monday_autopilot_settings', JSON.stringify(saved.risk));
+      localStorage.setItem('monday_auto_pilot', String(saved.enabled));
+      localStorage.setItem('sunday_exec_target_v1', saved.manual);
+      this.autoPilotEnabled = saved.enabled;
+      this.controlsLoadedFor = user;
+      this.ui.updateAutoPilotUI?.(saved.enabled);
+      window.dispatchEvent(new CustomEvent('execution-target-synced', { detail: saved.manual }));
+      return true;
+    };
+    this.preferenceSync = (this.preferenceSync || Promise.resolve()).then(run).catch(err => {
+      if (Object.keys(edits).length) this.ui.showToast('Settings sync pending', 'Your change will retry when connected.', 'warning');
+      console.warn('[Account settings]', err.message);
+      return false;
+    });
+    return this.preferenceSync;
+  }
+
   getAutoPilotTarget() {
     const user = this.authManager.getUserId();
     return localStorage.getItem('ap_target_pending_' + user) ||
@@ -1174,7 +1200,7 @@ export class App {
   }
 
   async scanAndExecuteAutoPilot() {
-    if (!this.autoPilotEnabled || this.isAutoPilotScanning) return;
+    if (!this.autoPilotEnabled || this.isAutoPilotScanning || this.controlsLoadedFor !== this.authManager.getUserId()) return;
     this.isAutoPilotScanning = true;
 
     try {
@@ -2133,7 +2159,7 @@ export class App {
       const effectiveUserId = (token === cfg.anonKey) ? 'guest_autopilot' : activeUserId;
 
       // 1. Reconcile user settings & preferences
-      this.pushSettingsToCloud().catch(() => { });
+      await this.syncAccountPreferences();
 
       // 2. Reconcile paper trades
       const toSyncTrades = [...(this.paperTrader.openPositions || []), ...(this.paperTrader.trades || [])].filter(t => {
@@ -2178,6 +2204,7 @@ export class App {
     });
 
     window.addEventListener('focus', () => {
+      this.refreshAccountControls();
       // Immediate cloud and signals catch-up whenever window regains user focus
       this.syncWithSupabaseCloud().catch(() => { });
       if (this.signalEngine && this.cryptoAdapter) {
