@@ -433,12 +433,7 @@ export class TerminalUI {
       dToggleAutopilot.addEventListener('click', () => {
         const toggle = document.getElementById('popover_autopilot_toggle');
         if (toggle) toggle.click();
-        const isAp = localStorage.getItem('monday_auto_pilot') === 'true';
-        const badge = document.getElementById('d_autopilot_badge');
-        if (badge) {
-          badge.textContent = isAp ? 'ON' : 'OFF';
-          badge.classList.toggle('active', isAp);
-        }
+        updateAutoPilotUI(this.autoPilotEnabled);
       });
     }
 
@@ -1361,8 +1356,8 @@ export class TerminalUI {
         if (raw) {
           const s = JSON.parse(raw);
           return {
-            marginUSD: Math.max(5, Math.min(500, parseFloat(s.marginUSD) || 20)),
-            leverage: Math.max(1, Math.min(50, parseInt(s.leverage, 10) || 20)),
+            marginUSD: Math.max(0.1, Math.min(10000, parseFloat(s.marginUSD) || 20)),
+            leverage: Math.max(1, Math.min(200, parseInt(s.leverage, 10) || 20)),
             maxTrades: Math.max(1, Math.min(100, parseInt(s.maxTrades, 10) || 2)),
             minRR: Math.max(1.5, Math.min(5.0, parseFloat(s.minRR) || 2.0))
           };
@@ -1375,6 +1370,12 @@ export class TerminalUI {
 
     const updateAutoPilotUI = (enabled) => {
       this.autoPilotEnabled = !!enabled;
+      if (settingsAutopilotToggle) settingsAutopilotToggle.checked = !!enabled;
+      const drawerAutopilotBadge = document.getElementById('d_autopilot_badge');
+      if (drawerAutopilotBadge) {
+        drawerAutopilotBadge.textContent = this.autoPilotEnabled ? 'ON' : 'OFF';
+        drawerAutopilotBadge.classList.toggle('active', this.autoPilotEnabled);
+      }
       const s = getPersistedAutoPilotSettings();
       if (autopilotWrapper) {
         autopilotWrapper.classList.toggle('active', this.autoPilotEnabled);
@@ -1470,9 +1471,14 @@ export class TerminalUI {
         if (labelConfluence) labelConfluence.textContent = `${inputConfluence.value}%`;
         if (badgeConfluence) badgeConfluence.textContent = `≥ ${inputConfluence.value}% Grade ${inputConfluence.value >= 85 ? 'A+' : inputConfluence.value >= 75 ? 'A' : 'B'}`;
       }
-      if (selectMinRR) selectMinRR.value = Number(s.minRR || 3.0).toFixed(1);
+      if (selectMinRR) selectMinRR.value = Number(s.minRR || 2.0).toFixed(1);
       if (switchEventShield) switchEventShield.checked = s.eventShieldEnabled !== false;
     };
+
+    window.addEventListener('autopilot-settings-synced', (e) => {
+      if (e?.detail) populateForm({ ...RECOMMENDED_SETTINGS, ...e.detail });
+      updateAutoPilotUI(this.autoPilotEnabled);
+    });
 
     if (inputConfluence) {
       inputConfluence.addEventListener('input', () => {

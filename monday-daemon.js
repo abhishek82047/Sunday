@@ -134,8 +134,8 @@ class MondayAutoPilotDaemon {
           const s = { ...parsed, ...parsed?.autopilotSettings };
           const synced = {
             autoPilotTarget: s.autoPilotTarget || 'website',
-            marginUSD: Math.max(5, Math.min(500, parseFloat(s.marginUSD || row.risk_usd) || 100)),
-            leverage: Math.max(1, Math.min(50, parseInt(s.leverage || row.reward_usd, 10) || 20)),
+            marginUSD: Math.max(0.1, Math.min(10000, parseFloat(s.marginUSD || row.risk_usd) || 100)),
+            leverage: Math.max(1, Math.min(200, parseInt(s.leverage || row.reward_usd, 10) || 20)),
             maxTrades: Math.max(1, Math.min(100, parseInt(s.maxTrades || row.position_size, 10) || 5)),
             minConfluence: Math.max(50, Math.min(95, parseInt(s.minConfluence, 10) || 75)),
             minRR: Math.max(1.5, Math.min(5.0, parseFloat(s.minRR || row.rr_ratio) || 2.0)),
@@ -170,8 +170,8 @@ class MondayAutoPilotDaemon {
           autoPilotTarget: s.autoPilotTarget || 'website',
           minConfluence: Math.max(50, Math.min(95, parseInt(s.minConfluence, 10) || 75)),
           minRR: Math.max(1.5, Math.min(5.0, parseFloat(s.minRR) || 2.0)),
-          marginUSD: Math.max(5, Math.min(500, parseFloat(s.marginUSD) || 100)),
-          leverage: Math.max(1, Math.min(50, parseInt(s.leverage, 10) || 20)),
+          marginUSD: Math.max(0.1, Math.min(10000, parseFloat(s.marginUSD) || 100)),
+          leverage: Math.max(1, Math.min(200, parseInt(s.leverage, 10) || 20)),
           maxTrades: Math.max(1, Math.min(100, parseInt(s.maxTrades, 10) || 5)),
           eventShieldEnabled: s.eventShieldEnabled !== false
         };
@@ -1204,24 +1204,29 @@ class MondayAutoPilotDaemon {
             }
 
             if (req.url === '/api/delta/order') {
-              const symbol = String(body.product_symbol || 'BTCUSD').toUpperCase();
+              const rawSym = String(body.product_symbol || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+              const symbol = rawSym.endsWith('USDT') ? rawSym.slice(0, -4) + 'USD' : (rawSym.endsWith('USD') ? rawSym : rawSym + 'USD');
+              const product = await this.deltaEntries.productFor(symbol,
+                (method, path) => this.deltaIndiaRequest(method, path, apiKey, apiSecret));
+              if (!product) throw new Error('Delta contract unavailable for ' + symbol);
               if (body.leverage && Number(body.leverage) >= 1) {
                 try {
-                  const prodInfo = await this.deltaIndiaRequest('GET', `/v2/products/${symbol}`, apiKey, apiSecret);
-                  const prodId = prodInfo?.result?.id;
-                  if (prodId) {
-                    await this.deltaIndiaRequest('POST', `/v2/products/${prodId}/orders/leverage`, apiKey, apiSecret, {
-                      leverage: String(Math.round(Number(body.leverage)))
-                    });
-                  }
+                  await this.deltaIndiaRequest('POST', '/v2/products/' + product.id + '/orders/leverage', apiKey, apiSecret, {
+                    leverage: String(Math.round(Number(body.leverage)))
+                  });
                 } catch (levErr) {
                   this.log(`Delta leverage set note (${symbol}): ${levErr.message}`, 'WARN');
                 }
               }
 
+              const cv = Number(product.contract_value || 0);
+              const rawQty = Number(body.coin_qty || 0);
+              const computedContracts = (cv > 0 && rawQty > 0) ? Math.round(rawQty / cv) : 0;
+              const finalSize = Math.max(1, computedContracts || Math.round(Number(body.size || settings.default_order_size || 1)));
+
               const orderPayload = {
-                product_symbol: symbol,
-                size: Math.max(1, Math.round(Number(body.size || settings.default_order_size || 1))),
+                product_id: product.id,
+                size: finalSize,
                 side: body.side === 'sell' ? 'sell' : 'buy',
                 order_type: body.order_type === 'limit_order' ? 'limit_order' : 'market_order'
               };

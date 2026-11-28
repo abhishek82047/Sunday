@@ -143,11 +143,12 @@ export class DeltaIndiaAdapter {
     return val;
   }
 
-  async placeOrder({ product_symbol, side, size, leverage, order_type = 'market_order', limit_price, stop_loss_price, take_profit_price }) {
+  async placeOrder({ product_symbol, side, size, coin_qty, leverage, order_type = 'market_order', limit_price, stop_loss_price, take_profit_price }) {
     return this.callDaemon('/api/delta/order', {
       product_symbol,
       side,
       size: Math.max(1, Math.round(Number(size || 1))),
+      coin_qty: coin_qty ? Number(coin_qty) : undefined,
       leverage: leverage ? Number(leverage) : undefined,
       order_type,
       limit_price,

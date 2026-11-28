@@ -1128,6 +1128,16 @@ export class App {
       this.controlsLoadedFor = user;
       this.ui.updateAutoPilotUI?.(saved.enabled);
       window.dispatchEvent(new CustomEvent('execution-target-synced', { detail: saved.manual }));
+      window.dispatchEvent(new CustomEvent('autopilot-settings-synced', { detail: saved.risk }));
+      if (this.authManager.isUserAuthenticated?.() && typeof window !== 'undefined' && window.deltaIndiaAdapter?.saveSettings) {
+        window.deltaIndiaAdapter.saveSettings({
+          autopilot_enabled: saved.enabled,
+          exec_target: saved.manual,
+          max_trades: saved.risk?.maxTrades,
+          min_confluence: saved.risk?.minConfluence,
+          min_rr: saved.risk?.minRR
+        }).catch(() => {});
+      }
       return true;
     };
     this.preferenceSync = (this.preferenceSync || Promise.resolve()).then(run).catch(err => {
@@ -1151,6 +1161,9 @@ export class App {
     await this.verifyAutoPilotTarget();
     if (localStorage.getItem('ap_target_pending_' + user)) {
       throw new Error('Destination sync pending. Automatic entries are paused on this device.');
+    }
+    if (this.authManager.isUserAuthenticated?.() && typeof window !== 'undefined' && window.deltaIndiaAdapter?.saveSettings) {
+      window.deltaIndiaAdapter.saveSettings({ autopilot_target: target }).catch(() => {});
     }
     await this.pushSettingsToCloud();
   }
@@ -1191,6 +1204,7 @@ export class App {
       if (pending && pending !== target) return null;
       if (pending) localStorage.removeItem(key);
       localStorage.setItem('ap_target_saved_' + user, target);
+      localStorage.setItem('sunday_autopilot_target_v1', target);
       window.dispatchEvent(new CustomEvent('autopilot-target-synced', { detail: target }));
       return target;
     }).catch(err => { console.warn('[Auto-Pilot destination]', err.message); return null; });

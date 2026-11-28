@@ -12,8 +12,9 @@ function exchange({ available = 400, positions = [], pending = [], contractValue
     if (path.includes('/positions/')) return { result: positions };
     if (path.includes('/orders?')) return { result: pending };
     if (path.includes('/orders/leverage')) return { success: true };
-    if (path.includes('/products/')) return { result: { settling_asset: { symbol: 'USD' },
-      notional_type: 'vanilla', state: 'live', id: 1, contract_value: contractValue, tick_size: 0.1, taker_commission_rate: 0.0005 } };
+    if (path.startsWith('/v2/products?')) return { result: ['BTCUSD','ETHUSD','SOLUSD','OPUSD','XRPUSD'].map(symbol => ({
+      symbol, contract_type: 'perpetual_futures', settling_asset: { symbol: 'USD' },
+      notional_type: 'vanilla', state: 'live', id: 1, contract_value: contractValue, tick_size: 0.1, taker_commission_rate: 0.0005 })) };
     if (path.includes('/tickers/')) return { result: { quotes: { best_ask: 100, best_bid: 99 } } };
     assert.equal(method, 'POST');
     assert.equal(path, '/v2/orders');
@@ -45,9 +46,18 @@ test('existing positions, concurrent requests, pending exposure and minimum size
     { positions: [{ size: 1, product_symbol: 'BTCUSD' }] },
     { pending: [{ product_symbol: 'BTCUSD', reduce_only: false }] }]) {
     const ex = exchange(opts);
-    assert.ok((await service.submit('other', entry, ex.request)).skipped);
+    assert.ok((await new DeltaEntries().submit('other', entry, ex.request)).skipped);
     assert.equal(ex.placed.length, 0);
   }
   const ex = exchange({ positions: [{ size: -1, product_symbol: 'SOLUSD' }] });
   assert.ok((await service.submit('other', { ...entry, maxTrades: 1 }, ex.request)).capacity);
+});
+test('larger baskets skip unlisted symbols and continue to a listed contract', async () => {
+  for (const maxTrades of [10, 20, 100]) {
+    const ex = exchange();
+    const service = new DeltaEntries();
+    assert.ok((await service.submit('u', { ...entry, symbol: 'MISSINGUSD', maxTrades }, ex.request)).skipped);
+    assert.equal(ex.placed.length, 0);
+    assert.ok((await service.submit('u', { ...entry, maxTrades }, ex.request)).order.id);
+  }
 });

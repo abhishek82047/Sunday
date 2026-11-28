@@ -4,7 +4,7 @@
  * Ensures zero stale cache on fresh opens while preserving ultra-fast offline fallback.
  */
 
-const CACHE_NAME = 'monday-speed-v8.8';
+const CACHE_NAME = 'monday-speed-v9.0';
 
 const PRECACHE_ASSETS = [
   './',
@@ -74,8 +74,8 @@ self.addEventListener('fetch', (event) => {
           });
         };
 
-        // 1200ms strict timeout safeguard against GitHub Pages throttling
-        const timeoutId = setTimeout(fallbackToCache, 1200);
+        // 3500ms timeout safeguard against slow mobile networks
+        const timeoutId = setTimeout(fallbackToCache, 3500);
 
         fetch(req, { cache: 'no-cache' })
           .then((networkResponse) => {

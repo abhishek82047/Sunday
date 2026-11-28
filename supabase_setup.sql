@@ -84,6 +84,13 @@ CREATE TABLE IF NOT EXISTS public.user_settings (
   updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+ALTER TABLE public.user_settings
+  ADD COLUMN IF NOT EXISTS exec_target TEXT DEFAULT 'website',
+  ADD COLUMN IF NOT EXISTS autopilot_target TEXT DEFAULT 'website',
+  ADD COLUMN IF NOT EXISTS max_trades INTEGER DEFAULT 2,
+  ADD COLUMN IF NOT EXISTS min_confluence INTEGER DEFAULT 75,
+  ADD COLUMN IF NOT EXISTS min_rr NUMERIC DEFAULT 2.0;
+
 ALTER TABLE public.user_settings ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS "Users can manage own settings" ON public.user_settings;

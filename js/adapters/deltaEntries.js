@@ -37,8 +37,9 @@ export class DeltaEntries {
     try {
       return await this.place(user, input, request);
     } catch (err) {
-      if (err.message === 'invalid_contract') {
+      if (err.message === 'invalid_contract' || /invalid_contract|contract.*not.*found|product.*not.*found/i.test(err.message)) {
         this.products?.delete(input.symbol);
+        this.reservations.delete(user + ':' + input.symbol);
         return { skipped: 'Delta contract unavailable for ' + input.symbol };
       }
       throw err;
