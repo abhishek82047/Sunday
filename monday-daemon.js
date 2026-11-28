@@ -18,6 +18,7 @@ import path from 'path';
 import http from 'http';
 import https from 'https';
 import crypto from 'crypto';
+import { positionTargets } from './js/adapters/deltaPositionTargets.js';
 import { readTarget, permitsVenue } from './js/engine/autoPilotTarget.js';
 import { DeltaEntries } from './js/adapters/deltaEntries.js';
 
@@ -1168,8 +1169,10 @@ class MondayAutoPilotDaemon {
 
             if (req.url === '/api/delta/positions') {
               const data = await this.deltaIndiaRequest('GET', '/v2/positions/margined', apiKey, apiSecret);
+              const positions = await positionTargets(data.result || [], path =>
+                this.deltaIndiaRequest('GET', path, apiKey, apiSecret));
               res.writeHead(200, { 'Content-Type': 'application/json' });
-              res.end(JSON.stringify({ success: true, positions: data.result || [] }));
+              res.end(JSON.stringify({ success: true, positions }));
               return;
             }
 

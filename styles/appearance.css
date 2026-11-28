@@ -381,3 +381,18 @@ html[data-theme] #profile_popover_menu {
     line-height: 1.35 !important;
   }
 }
+
+#view_passbook .delta-selected > :not(.positions-header-banner):not(#delta_passbook_container),
+#view_passbook .delta-selected :is(#btn_sync_cloud_passbook, #btn_purge_passbook, .positions-banner-sub),
+#delta_passbook_container [hidden], #delta_passbook_container[hidden] { display: none !important; }
+#delta_passbook_container {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+#delta_passbook_container .passbook-txn-header {
+  width: 100%; background: transparent; color: inherit; font: inherit; border: 0; text-align: start;
+}
+#delta_passbook_container .receipt-line b { overflow-wrap: anywhere; min-width: 0; }
+#passbook_source_toggle button[aria-pressed="false"] { background: transparent !important; color: var(--text-muted, #94a3b8) !important; }
+#pb_src_delta_btn[aria-pressed="true"] { background: rgba(249,115,22,.22) !important; color: #fb923c !important; }
