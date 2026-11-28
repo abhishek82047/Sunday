@@ -2,6 +2,33 @@ import { createHash } from 'node:crypto';
 
 export class DeltaEntries {
   busy = new Set();
+
+  async productFor(symbol, request) {
+    if (!this.products || Date.now() >= this.productsUntil) {
+      this.loadingProducts ??= (async () => {
+        const products = new Map();
+        let cursor = '';
+        const seen = new Set();
+        do {
+          const page = await request('GET', '/v2/products?contract_types=perpetual_futures&states=live&page_size=100' +
+            (cursor ? '&after=' + encodeURIComponent(cursor) : ''));
+          if (!Array.isArray(page.result)) throw new Error('Delta contract list unavailable');
+          for (const p of page.result) {
+            if (p.id && p.contract_type === 'perpetual_futures' && p.state === 'live' &&
+                p.notional_type === 'vanilla' && p.settling_asset?.symbol === 'USD' &&
+                !p.product_specs?.only_reduce_only_orders_allowed) products.set(p.symbol, p);
+          }
+          cursor = page.meta?.after;
+          if (cursor && seen.has(cursor)) throw new Error('Incomplete Delta contract list');
+          seen.add(cursor);
+        } while (cursor);
+        this.products = products;
+        this.productsUntil = Date.now() + 60000;
+      })().finally(() => { this.loadingProducts = null; });
+      await this.loadingProducts;
+    }
+    return this.products.get(symbol);
+  }
   reservations = new Map();
 
   async submit(user, input, request) {
@@ -9,6 +36,12 @@ export class DeltaEntries {
     this.busy.add(user);
     try {
       return await this.place(user, input, request);
+    } catch (err) {
+      if (err.message === 'invalid_contract') {
+        this.products?.delete(input.symbol);
+        return { skipped: 'Delta contract unavailable for ' + input.symbol };
+      }
+      throw err;
     } finally {
       this.busy.delete(user);
     }
@@ -24,6 +57,8 @@ export class DeltaEntries {
     }
     const long = direction === 'LONG';
     if (!(long ? stop < entry && entry < target : target < entry && entry < stop)) throw new Error('Invalid bracket');
+    const product = await this.productFor(symbol, request);
+    if (!product) return { skipped: 'No active Delta perpetual for ' + symbol };
     const [positions, orders, wallet] = await Promise.all([
       request('GET', '/v2/positions/margined'),
       request('GET', '/v2/orders?states=open,pending&page_size=100'),
@@ -47,13 +82,7 @@ export class DeltaEntries {
     const available = Number(wallet.result.find(w => w.asset_symbol === 'USD')?.available_balance);
     if (!(available - reserved >= margin)) return { skipped: 'Insufficient available USD margin', capacity: true };
 
-    const [metadata, quote] = await Promise.all([
-      request('GET', '/v2/products/' + symbol), request('GET', '/v2/tickers/' + symbol)
-    ]);
-    const product = metadata.result;
-    if (product?.settling_asset?.symbol !== 'USD' || product.notional_type !== 'vanilla' || product.state !== 'live') {
-      return { skipped: 'Unsupported Delta contract' };
-    }
+    const quote = await request('GET', '/v2/tickers/' + product.symbol);
     const price = Number(long ? quote.result?.quotes?.best_ask : quote.result?.quotes?.best_bid);
     const unit = Number(product.contract_value);
     const tick = Number(product.tick_size);
@@ -67,7 +96,12 @@ export class DeltaEntries {
     const size = Math.floor(margin / (price * unit * (1 / leverage + commission * 1.18)));
     if (!Number.isSafeInteger(size) || size < 1) return { skipped: 'Margin below one contract' };
     const id = 'ap' + createHash('sha256').update(JSON.stringify([user, symbol, direction, entry, sl, tp])).digest('hex').slice(0, 26);
-    await request('POST', '/v2/products/' + product.id + '/orders/leverage', { leverage: String(leverage) });
+    // Set leverage — some products reject this call; wrap so it never aborts the order
+    try {
+      await request('POST', '/v2/products/' + product.id + '/orders/leverage', { leverage: String(leverage) });
+    } catch (levErr) {
+      console.warn('[DeltaEntries] Leverage set skipped for', symbol, '—', levErr.message);
+    }
     // A delayed response or a timeout can follow an accepted market order.
     this.reservations.set(user + ':' + symbol, { user, symbol, margin, until: Date.now() + 60000 });
     const placed = await request('POST', '/v2/orders', { client_order_id: id, product_id: product.id,

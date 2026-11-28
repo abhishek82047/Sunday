@@ -3365,14 +3365,19 @@
         });
       };
 
+      window.addEventListener('execution-target-synced', e => syncExecTargetUI(e.detail));
+      const selectExecTarget = target => {
+        const val = adapter.setActiveTarget(target);
+        syncExecTargetUI(val);
+        (window.__AI_COPILOT_APP__ || window.app)?.syncAccountPreferences({ manual: val });
+      };
       syncExecTargetUI(adapter.getActiveTarget());
       syncAutoPilotTargetUI((window.app || window.__AI_COPILOT_APP__)?.getAutoPilotTarget() || adapter.getAutoPilotTarget());
       window.addEventListener('autopilot-target-synced', e => syncAutoPilotTargetUI(e.detail));
 
       document.querySelectorAll('[data-exec-target]').forEach((btn) => {
         btn.addEventListener('click', () => {
-          const val = adapter.setActiveTarget(btn.getAttribute('data-exec-target'));
-          syncExecTargetUI(val);
+          selectExecTarget(btn.getAttribute('data-exec-target'));
         });
       });
 
@@ -3387,6 +3392,37 @@
       });
 
       // 2. Intercept App Trade Execution for Website / Delta / Both (Terminal, Copilot & Auto-Pilot)
+      // Valid Delta Exchange India perpetual symbols (futures contract names)
+      const DELTA_INDIA_SYMBOLS = new Set([
+        'BTCUSD','ETHUSD','SOLUSD','BNBUSD','XRPUSD','DOGEUSD','AVAXUSD',
+        'MATICUSD','ADAUSD','LINKUSD','DOTUSD','UNIUSD','LTCUSD','ATOMUSD',
+        'OPUSD','TRXUSD','NEARUSD','AAVEUSD','FTMUSD','SANDUSD','MANAUSD',
+        'GALAUSD','APEUSD','LDOUSD','ARBUSD','INJUSD','SUIUSD','PEPEUSD',
+        'WIFUSD','BONKUSD','TIAUSD','JUPUSD','WUSD','ENAUSD','TAOUSD'
+      ]);
+
+      // Contract multipliers per symbol (how many contracts = 1 coin)
+      const DELTA_CONTRACT_MULT = {
+        BTCUSD: 1000,
+        ETHUSD: 100,
+        BNBUSD: 10,
+        SOLUSD: 10,
+        AVAXUSD: 10,
+        LINKUSD: 10,
+        DOTUSD: 10,
+        ATOMUSD: 10
+      };
+
+      // Detect if call comes from Auto-Pilot (no confirm dialog for auto trades)
+      const isAutoPilotCall = () => {
+        try {
+          const frames = new Error().stack || '';
+          return frames.includes('processAutoPilotExecution') ||
+                 frames.includes('scanAndExecuteAutoPilot') ||
+                 frames.includes('handleAutoPilotSignalFill');
+        } catch { return false; }
+      };
+
       const hookAppExecution = () => {
         const app = window.app || window.__AI_COPILOT_APP__;
         if (!app || app.__deltaExecHooked) return Boolean(app);
@@ -3407,20 +3443,40 @@
 
           try {
             const rawAsset = (customOrder?.asset || app.currentAsset || 'BTC').toUpperCase().replace(/[^A-Z0-9]/g, '');
-            const productSymbol = rawAsset.endsWith('USD') ? rawAsset : `${rawAsset}USD`;
+            // Normalize: strip USDT suffix → use USD
+            const baseAsset = rawAsset.endsWith('USDT') ? rawAsset.slice(0, -4) :
+                              (rawAsset.endsWith('USD') ? rawAsset.slice(0, -3) : rawAsset);
+            const productSymbol = baseAsset + 'USD';
+
+            // Validate against known Delta India symbols
+            if (!DELTA_INDIA_SYMBOLS.has(productSymbol)) {
+              app.ui?.showToast?.('Delta Skip', `${productSymbol} not supported on Delta India — using Paper Trade only`, 'info');
+              return websitePos || origExecute(customOrder);
+            }
+
             const dir = (customOrder?.direction || app.ui?.orderState?.direction || 'LONG').toUpperCase();
             const side = dir === 'SHORT' || dir === 'SELL' ? 'sell' : 'buy';
             const levInput = document.getElementById('order_leverage_input');
-            const leverage = Number(customOrder?.leverage || levInput?.value || 5);
+            const leverage = Math.max(1, Math.min(200, Number(customOrder?.leverage || levInput?.value || 5)));
             const qtyInput = document.getElementById('order_size_qty');
             const coinQty = Number(customOrder?.positionSize || qtyInput?.value || 0.001);
-            const mult = productSymbol === 'BTCUSD' ? 1000 : (productSymbol === 'ETHUSD' ? 100 : 1);
-            const contracts = Math.max(1, Math.round(coinQty * mult));
+            const mult = DELTA_CONTRACT_MULT[productSymbol] || 1;
+
+            // Calculate contracts — ensure at least 1
+            let contracts = Math.round(coinQty * mult);
+            if (contracts < 1) {
+              // Fallback: use margin-based sizing (assume $10 per contract as minimum)
+              const apSettings = app.getAutoPilotSettings?.() || {};
+              const marginUSD = apSettings.marginUSD || 20;
+              contracts = Math.max(1, Math.round(marginUSD / 10));
+            }
 
             const sl = customOrder?.stopLoss || document.getElementById('order_sl_input')?.value || undefined;
             const tp = customOrder?.target || document.getElementById('order_tp_input')?.value || undefined;
 
-            {
+            // Auto-pilot calls: no confirm dialog — just execute silently
+            const fromAutoPilot = customOrder?.__fromAutoPilot || isAutoPilotCall();
+            if (!fromAutoPilot) {
               const ok = window.confirm(
                 `Execute LIVE Delta Exchange India Order (${target.toUpperCase()})?\n\n` +
                 `Symbol: ${productSymbol}\n` +
@@ -3458,6 +3514,24 @@
       }, 400);
 
       // 3. Per-User Settings Load & Save
+      const applyAutoPilotState = (enabled) => {
+        // Apply autopilot ON/OFF to both the top-bar toggle and settings checkbox
+        const toggleBtn = document.getElementById('autopilot_toggle_btn');
+        const settingsChk = document.getElementById('settings_autopilot_toggle');
+        const app2 = window.app || window.__AI_COPILOT_APP__;
+        if (app2 && typeof app2.autoPilotEnabled !== 'undefined') {
+          app2.autoPilotEnabled = enabled;
+          app2.ui?.updateAutoPilotUI?.(enabled);
+        }
+        if (toggleBtn) {
+          toggleBtn.setAttribute('aria-checked', String(enabled));
+          toggleBtn.classList.toggle('active', enabled);
+        }
+        if (settingsChk) settingsChk.checked = enabled;
+        // Persist to localStorage as well so app reads it on fast path
+        localStorage.setItem('monday_auto_pilot', String(enabled));
+      };
+
       const loadUserSettings = async () => {
         try {
           const { user, settings } = await adapter.loadSettings();
@@ -3468,11 +3542,47 @@
             if (secretEl) secretEl.value = settings.delta_api_secret || '';
             const riskEl = document.getElementById('settings_risk_per_trade');
             if (riskEl && settings.risk_per_trade) riskEl.value = String(settings.risk_per_trade);
-            if (settings.execution_mode === 'delta_india') {
-              adapter.setActiveTarget('delta');
-              syncExecTargetUI('delta');
+
+            // 🔁 Restore autopilot ON/OFF from cloud (mobile ↔ desktop sync)
+            if (typeof settings.autopilot_enabled === 'boolean') {
+              applyAutoPilotState(settings.autopilot_enabled);
             }
-            setStatus('Per-user settings loaded', '#34d399');
+
+            // 🔁 Restore exec target & autopilot target from cloud
+            if (settings.exec_target) {
+              selectExecTarget(settings.exec_target);
+            } else if (settings.execution_mode === 'delta_india') {
+              selectExecTarget('delta');
+            }
+            if (settings.autopilot_target) {
+              const ap3 = window.app || window.__AI_COPILOT_APP__;
+              if (ap3) {
+                syncAutoPilotTargetUI(settings.autopilot_target);
+                adapter.setAutoPilotTarget(settings.autopilot_target);
+              }
+            }
+
+            // 🔁 Restore autopilot settings (maxTrades, minConfluence, minRR, margin, leverage)
+            if (settings.max_trades || settings.min_confluence || settings.min_rr) {
+              const existing = (() => { try { return JSON.parse(localStorage.getItem('monday_autopilot_settings') || '{}'); } catch { return {}; } })();
+              const merged = {
+                ...existing,
+                ...(settings.max_trades ? { maxTrades: settings.max_trades } : {}),
+                ...(settings.min_confluence ? { minConfluence: settings.min_confluence } : {}),
+                ...(settings.min_rr ? { minRR: settings.min_rr } : {})
+              };
+              localStorage.setItem('monday_autopilot_settings', JSON.stringify(merged));
+
+              // Apply to UI selects/inputs if they exist
+              const mtEl = document.getElementById('select_autopilot_maxtrades');
+              if (mtEl && settings.max_trades) mtEl.value = String(settings.max_trades);
+              const cEl = document.getElementById('input_autopilot_confluence');
+              if (cEl && settings.min_confluence) { cEl.value = settings.min_confluence; cEl.dispatchEvent(new Event('input')); }
+              const rrEl = document.getElementById('input_autopilot_minrr');
+              if (rrEl && settings.min_rr) { rrEl.value = settings.min_rr; rrEl.dispatchEvent(new Event('input')); }
+            }
+
+            setStatus('Per-user settings loaded ✓', '#34d399');
           } else {
             setStatus('No Delta API saved yet for this account', '#fbbf24');
           }
@@ -3482,6 +3592,40 @@
         }
       };
 
+      // 🔄 Auto-save autopilot ON/OFF to Supabase whenever the toggle is clicked
+      const wireAutoPilotSyncToCloud = () => {
+        const apToggleBtn = document.getElementById('autopilot_toggle_btn');
+        const popoverToggle = document.getElementById('popover_autopilot_toggle');
+        const saveApState = async () => {
+          try {
+            const app2 = window.app || window.__AI_COPILOT_APP__;
+            const enabled = app2?.autoPilotEnabled ?? false;
+            const apSettings = app2?.getAutoPilotSettings?.() || {};
+            const mtEl = document.getElementById('select_autopilot_maxtrades');
+            const cEl = document.getElementById('input_autopilot_confluence');
+            const rrEl = document.getElementById('input_autopilot_minrr');
+            await adapter.saveSettings({
+              autopilot_enabled: enabled,
+              exec_target: adapter.getActiveTarget(),
+              autopilot_target: adapter.getAutoPilotTarget(),
+              max_trades: mtEl ? Number(mtEl.value) : (apSettings.maxTrades || 5),
+              min_confluence: cEl ? Number(cEl.value) : (apSettings.minConfluence || 75),
+              min_rr: rrEl ? Number(rrEl.value) : (apSettings.minRR || 2.0)
+            });
+          } catch (e) { /* silent — user may not be signed in */ }
+        };
+        // Debounce 800ms to avoid spamming Supabase
+        let saveTimer;
+        const debouncedSave = () => { clearTimeout(saveTimer); saveTimer = setTimeout(saveApState, 800); };
+        [apToggleBtn, popoverToggle].forEach(el => el?.addEventListener('click', () => setTimeout(debouncedSave, 100)));
+        // Also hook settings changes
+        ['select_autopilot_maxtrades','input_autopilot_confluence','input_autopilot_minrr'].forEach(id => {
+          document.getElementById(id)?.addEventListener('change', debouncedSave);
+        });
+      };
+      // Wire after DOM ready
+      wireAutoPilotSyncToCloud();
+
       saveBtn?.addEventListener('click', async () => {
         try {
           setStatus('Saving to your account...', '#a5b4fc');
@@ -3489,6 +3633,10 @@
           const apEl = document.getElementById('settings_autopilot_toggle');
           const nsEl = document.getElementById('settings_news_shield_toggle');
           const levEl = document.getElementById('order_leverage_input');
+          const mtEl = document.getElementById('select_autopilot_maxtrades');
+          const cEl = document.getElementById('input_autopilot_confluence');
+          const rrEl = document.getElementById('input_autopilot_minrr');
+          const app2 = window.app || window.__AI_COPILOT_APP__;
 
           const saved = await adapter.saveSettings({
             execution_mode: modeEl?.value,
@@ -3496,13 +3644,17 @@
             delta_api_secret: secretEl?.value,
             default_leverage: levEl?.value || 5,
             risk_per_trade: riskEl?.value,
-            autopilot_enabled: apEl?.checked,
-            news_shield_enabled: nsEl?.checked
+            autopilot_enabled: app2?.autoPilotEnabled ?? apEl?.checked ?? false,
+            news_shield_enabled: nsEl?.checked,
+            exec_target: adapter.getActiveTarget(),
+            autopilot_target: adapter.getAutoPilotTarget(),
+            max_trades: mtEl ? Number(mtEl.value) : 5,
+            min_confluence: cEl ? Number(cEl.value) : 75,
+            min_rr: rrEl ? Number(rrEl.value) : 2.0
           });
           const nextTarget = saved.execution_mode === 'delta_india' ? 'delta' : 'website';
-          adapter.setActiveTarget(nextTarget);
-          syncExecTargetUI(nextTarget);
-          setStatus('Saved privately to your account!', '#34d399');
+          selectExecTarget(nextTarget);
+          setStatus('Saved privately to your account! ✓', '#34d399');
         } catch (err) {
           setStatus(err.message, '#f87171');
         }
@@ -3889,8 +4041,7 @@
           deltaBtn.innerHTML = '<i class="ph-bold ph-lightning"></i> Load to Delta';
           deltaBtn.addEventListener('click', (e) => {
             e.stopPropagation();
-            adapter.setActiveTarget('delta');
-            syncExecTargetUI('delta');
+            selectExecTarget('delta');
             loadBtn.click();
           });
           row.appendChild(deltaBtn);

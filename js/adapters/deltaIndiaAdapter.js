@@ -53,16 +53,25 @@ export class DeltaIndiaAdapter {
     const { client, user } = await this.getSessionContext();
     const row = {
       user_id: user.id,
-      delta_api_key: (payload.delta_api_key || '').trim(),
-      delta_api_secret: (payload.delta_api_secret || '').trim(),
-      execution_mode: payload.execution_mode === 'delta_india' ? 'delta_india' : 'paper',
-      risk_per_trade: Number(payload.risk_per_trade) || 2.0,
-      default_leverage: Number(payload.default_leverage) || 5,
-      default_order_size: Number(payload.default_order_size) || 1,
-      autopilot_enabled: Boolean(payload.autopilot_enabled),
-      news_shield_enabled: payload.news_shield_enabled !== false,
       updated_at: new Date().toISOString()
     };
+
+    // Core Delta API credentials (only set if provided)
+    if (payload.delta_api_key !== undefined) row.delta_api_key = (payload.delta_api_key || '').trim();
+    if (payload.delta_api_secret !== undefined) row.delta_api_secret = (payload.delta_api_secret || '').trim();
+    if (payload.execution_mode !== undefined) row.execution_mode = payload.execution_mode === 'delta_india' ? 'delta_india' : 'paper';
+    if (payload.risk_per_trade !== undefined) row.risk_per_trade = Number(payload.risk_per_trade) || 2.0;
+    if (payload.default_leverage !== undefined) row.default_leverage = Number(payload.default_leverage) || 5;
+    if (payload.default_order_size !== undefined) row.default_order_size = Number(payload.default_order_size) || 1;
+    if (payload.news_shield_enabled !== undefined) row.news_shield_enabled = payload.news_shield_enabled !== false;
+
+    // Auto-pilot & sync columns
+    if (payload.autopilot_enabled !== undefined) row.autopilot_enabled = Boolean(payload.autopilot_enabled);
+    if (payload.exec_target !== undefined) row.exec_target = payload.exec_target || 'website';
+    if (payload.autopilot_target !== undefined) row.autopilot_target = payload.autopilot_target || 'website';
+    if (payload.max_trades !== undefined) row.max_trades = Math.max(1, Math.min(100, Number(payload.max_trades) || 5));
+    if (payload.min_confluence !== undefined) row.min_confluence = Math.max(50, Math.min(95, Number(payload.min_confluence) || 75));
+    if (payload.min_rr !== undefined) row.min_rr = Math.max(1.5, Math.min(5.0, Number(payload.min_rr) || 2.0));
 
     const { data, error } = await client
       .from('user_settings')
