@@ -1985,6 +1985,8 @@ export class TerminalUI {
   bindDerivativesOrderDesk() {
     const dirLongBtn = document.getElementById('btn_order_dir_long');
     const dirShortBtn = document.getElementById('btn_order_dir_short');
+    const marketTab = document.getElementById('tab_order_market');
+    const limitTab = document.getElementById('tab_order_limit');
     const levInput = document.getElementById('order_leverage_input');
     const levSlider = document.getElementById('order_leverage_slider');
     const marginInput = document.getElementById('order_margin_usdt');
@@ -1993,10 +1995,28 @@ export class TerminalUI {
     const slInput = document.getElementById('order_sl_input');
     const execBtn = document.getElementById('execute_trade_btn');
 
+    if (marketTab && limitTab) {
+      marketTab.addEventListener('click', () => {
+        this.orderState.orderType = 'MARKET';
+        this.signalPrefillLock = null;
+        marketTab.classList.add('active');
+        limitTab.classList.remove('active');
+        this.refreshDerivativesOrderDesk();
+      });
+
+      limitTab.addEventListener('click', () => {
+        this.orderState.orderType = 'LIMIT';
+        limitTab.classList.add('active');
+        marketTab.classList.remove('active');
+        this.refreshDerivativesOrderDesk();
+      });
+    }
+
     // 1. Long / Short Direction Toggle
     if (dirLongBtn && dirShortBtn) {
       dirLongBtn.addEventListener('click', () => {
         this.userDirectionLocked = true;
+        this.signalPrefillLock = null;
         if (this.orderState.direction === 'LONG' && dirLongBtn.classList.contains('active')) return;
         this.orderState.direction = 'LONG';
         dirLongBtn.classList.add('active');
@@ -2007,6 +2027,7 @@ export class TerminalUI {
 
       dirShortBtn.addEventListener('click', () => {
         this.userDirectionLocked = true;
+        this.signalPrefillLock = null;
         if (this.orderState.direction === 'SHORT' && dirShortBtn.classList.contains('active')) return;
         this.orderState.direction = 'SHORT';
         dirShortBtn.classList.add('active');
@@ -3302,8 +3323,18 @@ export class TerminalUI {
     // Feed parameters into Delta Exchange order desk
     const cleanPrice = (val) => {
       const n = Number(val);
-      return isNaN(n) ? 0 : +(n.toFixed(2));
+      if (!Number.isFinite(n) || n === 0) return 0;
+      const abs = Math.abs(n);
+      const decimals = abs >= 1000 ? 2 : abs >= 10 ? 3 : abs >= 1 ? 4 : abs >= 0.01 ? 5 : 6;
+      return Number(n.toFixed(decimals));
     };
+
+    const lock = this.signalPrefillLock;
+    const isPrefillLocked = lock && Date.now() < (lock.expiresAt || 0) && (!lock.asset || !riskParams.asset || lock.asset === riskParams.asset);
+    if (isPrefillLocked) {
+      this.refreshDerivativesOrderDesk();
+      return;
+    }
 
     if (riskParams.direction && !this.userDirectionLocked) {
       const dirUpper = riskParams.direction.toUpperCase();
@@ -3810,32 +3841,90 @@ export class TerminalUI {
   }
 
   prefillOrderDesk(params = {}) {
+    if (!this.orderState) this.orderState = {};
+    this.signalPrefillLock = {
+      asset: params.asset || this.orderState.asset || null,
+      expiresAt: Date.now() + 20000
+    };
+    if (params.asset) this.orderState.asset = params.asset;
+
+    const formatPx = (val) => {
+      const n = Number(val);
+      if (!Number.isFinite(n) || n === 0) return 0;
+      const abs = Math.abs(n);
+      const decimals = abs >= 1000 ? 2 : abs >= 10 ? 3 : abs >= 1 ? 4 : abs >= 0.01 ? 5 : 6;
+      return Number(n.toFixed(decimals));
+    };
+
     if (params.direction) {
-      this.orderDirection = params.direction.toUpperCase();
-      const longBtn = document.getElementById('btn_side_long');
-      const shortBtn = document.getElementById('btn_side_short');
+      const dirUpper = String(params.direction).toUpperCase();
+      this.orderDirection = dirUpper;
+      this.orderState.direction = dirUpper;
+      this.userDirectionLocked = true;
+      const longBtn = document.getElementById('btn_order_dir_long');
+      const shortBtn = document.getElementById('btn_order_dir_short');
       if (longBtn && shortBtn) {
-        longBtn.classList.toggle('active', this.orderDirection === 'LONG');
-        shortBtn.classList.toggle('active', this.orderDirection === 'SHORT');
+        longBtn.classList.toggle('active', dirUpper === 'LONG');
+        shortBtn.classList.toggle('active', dirUpper === 'SHORT');
       }
     }
-    if (params.orderType === 'LIMIT') {
-      const limitTab = document.getElementById('tab_order_limit');
-      if (limitTab) limitTab.click();
+
+    const requestedType = params.orderType ? String(params.orderType).toUpperCase() : '';
+    const marketTab = document.getElementById('tab_order_market');
+    const limitTab = document.getElementById('tab_order_limit');
+    if (requestedType === 'LIMIT') {
+      this.orderState.orderType = 'LIMIT';
+      if (limitTab) limitTab.classList.add('active');
+      if (marketTab) marketTab.classList.remove('active');
+    } else if (requestedType === 'MARKET') {
+      this.orderState.orderType = 'MARKET';
+      if (marketTab) marketTab.classList.add('active');
+      if (limitTab) limitTab.classList.remove('active');
     }
-    if (params.stopLoss) {
+
+    const targetEntry = Number(params.limitPrice ?? params.entryPrice);
+    if (Number.isFinite(targetEntry) && targetEntry > 0) {
+      this.orderState.entryPrice = formatPx(targetEntry);
+    }
+
+    const marginEl = document.getElementById('order_margin_usdt');
+    const levEl = document.getElementById('order_leverage_input');
+    const qtyEl = document.getElementById('order_size_qty');
+    const marginUsd = Number(marginEl?.value || this.orderState.margin || 0);
+    const leverage = Number(levEl?.value || this.orderState.leverage || 10);
+    if (qtyEl && marginUsd > 0 && leverage > 0 && Number(this.orderState.entryPrice) > 0) {
+      const calcQty = (marginUsd * leverage) / Number(this.orderState.entryPrice);
+      qtyEl.value = calcQty >= 10 ? calcQty.toFixed(2) : calcQty >= 1 ? calcQty.toFixed(3) : calcQty.toFixed(4);
+    }
+
+    const slNum = Number(params.stopLoss);
+    if (Number.isFinite(slNum) && slNum > 0) {
+      const cleanSl = formatPx(slNum);
+      this.orderState.slPrice = cleanSl;
       const slInput = document.getElementById('order_sl_input');
       if (slInput) {
-        slInput.value = params.stopLoss;
+        slInput.value = cleanSl;
         slInput.dispatchEvent(new Event('input', { bubbles: true }));
       }
     }
-    if (params.takeProfit) {
+
+    const tpNum = Number(params.takeProfit);
+    if (Number.isFinite(tpNum) && tpNum > 0) {
+      const cleanTp = formatPx(tpNum);
+      this.orderState.tpPrice = cleanTp;
       const tpInput = document.getElementById('order_tp_input');
       if (tpInput) {
-        tpInput.value = params.takeProfit;
+        tpInput.value = cleanTp;
         tpInput.dispatchEvent(new Event('input', { bubbles: true }));
       }
+    }
+
+    this.refreshDerivativesOrderDesk?.();
+    const deskEl = document.querySelector('.derivatives-order-desk');
+    if (deskEl && typeof deskEl.scrollIntoView === 'function') {
+      try {
+        deskEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      } catch (_) {}
     }
   }
 

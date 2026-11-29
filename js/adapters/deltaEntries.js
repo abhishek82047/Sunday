@@ -91,7 +91,10 @@ export class DeltaEntries {
     if (!(price > 0 && unit > 0 && tick > 0 && commission >= 0)) return { skipped: 'Missing executable quote or contract specification' };
     const align = v => Number((Math.round(v / tick) * tick).toPrecision(12));
     const sl = align(stop), tp = align(target);
-    if (!(long ? sl < price && price <= entry && price < tp : tp < price && price >= entry && price < sl)) {
+    // Allow a small 0.35% cross-exchange basis/spread buffer while still rejecting extended moves (>= 40% to target).
+    const maxLongEntry = Math.min(tp, entry * 1.0035, entry + (tp - entry) * 0.4);
+    const minShortEntry = Math.max(tp, entry * 0.9965, entry - (entry - tp) * 0.4);
+    if (!(long ? sl < price && price <= maxLongEntry && price < tp : tp < price && price >= minShortEntry && price < sl)) {
       return { skipped: 'Delta quote outside entry zone' };
     }
     const size = Math.floor(margin / (price * unit * (1 / leverage + commission * 1.18)));

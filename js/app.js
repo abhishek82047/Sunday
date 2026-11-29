@@ -744,7 +744,7 @@ export class App {
         }
 
         // ⚡ Immediate Auto-Pilot Execution for Active Tradeable Signals
-        if (this.autoPilotEnabled) {
+        if (this.autoPilotEnabled && this.controlsLoadedFor === this.authManager.getUserId()) {
           const settings = this.getAutoPilotSettings();
           for (const cs of cloudSignals) {
             if (this.paperTrader.openPositions.length >= settings.maxTrades) break;
@@ -757,6 +757,9 @@ export class App {
               const tpP = Number(cs.target_price);
               const inZone = isLong ? (curP > slP && curP < tpP) : (curP < slP && curP > tpP);
               if (inZone) {
+                let sigMeta = {};
+                try { sigMeta = typeof cs.strategy === 'string' ? JSON.parse(cs.strategy) : (cs.strategy || {}); } catch {}
+                const createdMs = cs.created_at ? new Date(cs.created_at).getTime() : Date.now();
                 this.handleAutoPilotSignalFill({
                   id: cs.id,
                   asset: cs.asset,
@@ -764,7 +767,10 @@ export class App {
                   entryPrice: Number(cs.entry_price),
                   stopLossPrice: slP,
                   takeProfitPrice: tpP,
-                  riskReward: Number(cs.rr_ratio) || 2.5
+                  riskReward: Number(cs.rr_ratio) || 2.5,
+                  filledAt: sigMeta.filledAt || createdMs,
+                  issuedAt: sigMeta.issuedAt || createdMs,
+                  status: 'ACTIVE'
                 });
               }
             }
@@ -815,7 +821,11 @@ export class App {
     if (data.asset === this.currentAsset) {
       this.ui.updateTicker(data);
       if (this.ui.orderState && data.price) {
-        this.ui.orderState.entryPrice = data.price;
+        const lock = this.ui.signalPrefillLock;
+        const lockActive = lock && Date.now() < (lock.expiresAt || 0) && (!lock.asset || lock.asset === this.currentAsset);
+        if (!(lockActive && this.ui.orderState.orderType === 'LIMIT' && Number(this.ui.orderState.entryPrice) > 0)) {
+          this.ui.orderState.entryPrice = data.price;
+        }
         this.ui.refreshDerivativesOrderDesk();
       }
     }
@@ -1124,6 +1134,7 @@ export class App {
       localStorage.setItem('monday_autopilot_settings', JSON.stringify(saved.risk));
       localStorage.setItem('monday_auto_pilot', String(saved.enabled));
       localStorage.setItem('sunday_exec_target_v1', saved.manual);
+      const prevControlsUser = this.controlsLoadedFor;
       this.autoPilotEnabled = saved.enabled;
       this.controlsLoadedFor = user;
       this.ui.updateAutoPilotUI?.(saved.enabled);
@@ -1137,6 +1148,13 @@ export class App {
           min_confluence: saved.risk?.minConfluence,
           min_rr: saved.risk?.minRR
         }).catch(() => {});
+      }
+      if (saved.enabled && prevControlsUser !== user) {
+        setTimeout(() => {
+          if (this.autoPilotEnabled && typeof this.scanAndExecuteAutoPilot === 'function') {
+            this.scanAndExecuteAutoPilot().catch(() => {});
+          }
+        }, 800);
       }
       return true;
     };
@@ -1224,12 +1242,18 @@ export class App {
       const openPositions = venue === 'website' ? this.paperTrader.openPositions : [];
       if (openPositions.length >= settings.maxTrades) return;
 
-      // 🛡️ FULL-MARKET PARALLEL SCANNER (All coins evaluated simultaneously)
+      // 🛡️ FOCUSED LIQUID-MARKET SWARM SCANNER (Avoids Coinbase 429 burst on 250+ illiquid pairs)
       let baseCandidates;
       if (this.currentMarket === 'India') {
         baseCandidates = ['NIFTY', 'BANKNIFTY', 'RELIANCE', 'TATAMOTORS', 'HDFCBANK', 'HAL', 'ZOMATO', 'INFY', 'TCS', 'ICICIBANK', 'SBIN', 'BHARTIARTL', 'KOTAKBANK', 'LT', 'AXISBANK', 'SWIGGY', 'HYUNDAI', 'BAJAJHFL', 'WAREE', 'NTPCGREEN'];
       } else {
-        baseCandidates = this.cryptoAdapter?.allMarkets ? this.cryptoAdapter.allMarkets.map(m => m.baseAsset) : ['BTC', 'ETH', 'SOL'];
+        const coreMarkets = this.cryptoAdapter?.allMarkets ? this.cryptoAdapter.allMarkets.slice(0, 40).map(m => m.baseAsset) : ['BTC', 'ETH', 'SOL'];
+        const starred = this.ui?.getStarredAssets?.('Crypto') || [];
+        const sigAssets = (this.signalEngine?.getSignals?.('ALL') || [])
+          .filter(s => s.status === 'ACTIVE' || s.status === 'PENDING')
+          .map(s => s.asset);
+        const fillAssets = this.deltaSignalFills ? Array.from(this.deltaSignalFills.keys()) : [];
+        baseCandidates = Array.from(new Set([...coreMarkets, ...starred, ...sigAssets, ...fillAssets]));
       }
       const candidateAssets = this.currentAsset
         ? [this.currentAsset, ...baseCandidates.filter(a => a !== this.currentAsset)]
@@ -1240,70 +1264,105 @@ export class App {
         !openPositions.some(p => p.asset === asset)
       );
 
-      // 🚀 PARALLEL SWARM EVALUATION: Evaluate all candidate coins simultaneously (<400ms)
-      const swarmResults = await Promise.all(
-        availableCandidates.map(async (asset) => {
-          try {
-            if (!this.autoPilotEnabled) return null;
+      // 🚀 THROTTLED PARALLEL SWARM EVALUATION (Batched to avoid exchange rate limits)
+      const swarmResults = [];
+      const evalCandidate = async (asset) => {
+        try {
+          if (!this.autoPilotEnabled) return null;
 
-            // 0. Asset-Specific Event Risk Shield Gatekeeper (Capital Preservation Armor)
-            if (settings.eventShieldEnabled) {
-              const assetRisk = this.newsEngine.getOverallEventRisk(asset, this.currentMarket);
-              if (assetRisk && assetRisk.isShieldTriggered) {
-                console.log(`[Auto-Pilot Swarm] Skipping ${asset}: Event Risk Shield active (${assetRisk.summary || 'Shock Catalyst'}).`);
-                return null;
-              }
-            }
-
-            const evalData = await this.evaluateAsset(asset);
-            if (!evalData?.strategyResult || (venue !== 'website' && evalData.isSynthetic)) return null;
-
-            let { strategyResult } = evalData;
-            const fill = venue !== 'website' && this.deltaSignalFills?.get(asset);
-            if (fill && Date.now() - fill.timestamp < 300000 && strategyResult.direction === fill.signal.direction) {
-              const sig = fill.signal;
-              strategyResult = { ...strategyResult, levels: { ...strategyResult.levels,
-                entry: Number(sig.entryPrice), stopLoss: Number(sig.stopLossPrice),
-                target: Number(sig.takeProfitPrice), rrRatio: Number(sig.riskReward) } };
-            } else if (fill) {
-              this.deltaSignalFills.delete(asset);
-            }
-            const proposedDir = strategyResult.direction || 'LONG';
-            const entryLvl = strategyResult.levels?.entry;
-            const targetLvl = strategyResult.levels?.target;
-
-            // 1. Mandatory Cooldown Guard
-            if (this.isAssetOnCooldown(asset, proposedDir)) {
+          // 0. Asset-Specific Event Risk Shield Gatekeeper (Capital Preservation Armor)
+          if (settings.eventShieldEnabled) {
+            const assetRisk = this.newsEngine.getOverallEventRisk(asset, this.currentMarket);
+            if (assetRisk && assetRisk.isShieldTriggered) {
+              console.log(`[Auto-Pilot Swarm] Skipping ${asset}: Event Risk Shield active (${assetRisk.summary || 'Shock Catalyst'}).`);
               return null;
             }
+          }
 
-            // 2. Setup Exhaustion Guard: Prevent re-trading identical completed setup
-            if (entryLvl && targetLvl && this.isSetupExhausted(asset, proposedDir, entryLvl, targetLvl)) {
-              return null;
+          const evalData = await this.evaluateAsset(asset);
+          if (!evalData?.strategyResult || (venue !== 'website' && evalData.isSynthetic)) return null;
+
+          let { strategyResult } = evalData;
+          const fill = venue !== 'website' && this.deltaSignalFills?.get(asset);
+          const fillActive = fill && (Date.now() - fill.timestamp < 2700000);
+          if (fill && !fillActive) {
+            this.deltaSignalFills.delete(asset);
+          }
+          const htfDir = strategyResult.htfTrend?.direction;
+          const fillMatchesHtf = !htfDir || htfDir === 'UNCLEAR' ||
+            (htfDir === 'BULLISH' && fill?.signal?.direction === 'LONG') ||
+            (htfDir === 'BEARISH' && fill?.signal?.direction === 'SHORT');
+
+          let signalFillEligible = false;
+          if (fillActive && fillMatchesHtf) {
+            const sig = fill.signal;
+            const liveP = Number(evalData.currentPrice);
+            const sigSl = Number(sig.stopLossPrice);
+            const sigTp = Number(sig.takeProfitPrice);
+            const isLongSig = (sig.direction || 'LONG').toUpperCase() === 'LONG';
+            const insideSig = isLongSig ? (liveP > sigSl && liveP < sigTp) : (liveP < sigSl && liveP > sigTp);
+            const rrOk = Number(sig.riskReward || 2.0) >= settings.minRR;
+            if (insideSig && rrOk) {
+              strategyResult = {
+                ...strategyResult,
+                direction: sig.direction,
+                htfTrend: { ...(strategyResult.htfTrend || {}), direction: isLongSig ? 'BULLISH' : 'BEARISH' },
+                levels: {
+                  ...(strategyResult.levels || {}),
+                  entry: Number(sig.entryPrice),
+                  stopLoss: sigSl,
+                  target: sigTp,
+                  rrRatio: Number(sig.riskReward)
+                }
+              };
+              signalFillEligible = true;
             }
+          }
 
-            // Dynamic execution eligibility: Either state is CONFIRMED, or score meets user standards
-            const isEligible = (
-              strategyResult.state === 'CONFIRMED' ||
-              (strategyResult.confluenceScore >= settings.minConfluence && strategyResult.levels?.rrRatio >= settings.minRR)
-            ) && strategyResult.levels;
+          const proposedDir = strategyResult.direction || 'LONG';
+          const entryLvl = strategyResult.levels?.entry;
+          const targetLvl = strategyResult.levels?.target;
 
-            return {
-              asset,
-              proposedDir,
-              strategyResult,
-              isEligible,
-              confluenceScore: strategyResult.confluenceScore || 0,
-              currentPrice: evalData.currentPrice,
-              state: strategyResult.state,
-              htfTrend: strategyResult.htfTrend?.direction
-            };
-          } catch (err) {
-            console.warn(`[Auto-Pilot Swarm] Error on ${asset}:`, err.message);
+          // 1. Mandatory Cooldown Guard
+          if (this.isAssetOnCooldown(asset, proposedDir)) {
             return null;
           }
-        })
-      );
+
+          // 2. Setup Exhaustion Guard: Prevent re-trading identical completed setup
+          if (entryLvl && targetLvl && this.isSetupExhausted(asset, proposedDir, entryLvl, targetLvl)) {
+            return null;
+          }
+
+          // Dynamic execution eligibility: Confirmed, meets user confluence/RR, or active cloud Radar fill
+          const isEligible = (
+            signalFillEligible ||
+            strategyResult.state === 'CONFIRMED' ||
+            (strategyResult.confluenceScore >= settings.minConfluence && strategyResult.levels?.rrRatio >= settings.minRR)
+          ) && strategyResult.levels;
+
+          return {
+            asset,
+            proposedDir,
+            strategyResult,
+            isEligible,
+            confluenceScore: signalFillEligible ? Math.max(strategyResult.confluenceScore || 0, 85) : (strategyResult.confluenceScore || 0),
+            currentPrice: evalData.currentPrice,
+            state: strategyResult.state,
+            htfTrend: strategyResult.htfTrend?.direction
+          };
+        } catch (err) {
+          console.warn(`[Auto-Pilot Swarm] Error on ${asset}:`, err.message);
+          return null;
+        }
+      };
+
+      const chunkSize = 8;
+      for (let i = 0; i < availableCandidates.length; i += chunkSize) {
+        if (!this.autoPilotEnabled) break;
+        const batch = availableCandidates.slice(i, i + chunkSize);
+        const batchRes = await Promise.all(batch.map(evalCandidate));
+        swarmResults.push(...batchRes);
+      }
 
       // Feed full multi-asset radar overview to Copilot Brain so it knows what's happening across all coins
       const validSwarm = swarmResults.filter(Boolean);
@@ -1497,8 +1556,8 @@ export class App {
     if (!venue || !this.autoPilotEnabled || venue !== this.getAutoPilotTarget()) return;
     if (venue !== 'website') {
       this.deltaSignalFills ??= new Map();
-      const timestamp = Number(signal.filledAt || signal.issuedAt);
-      if (timestamp > 0 && Date.now() - timestamp < 300000) {
+      const timestamp = Number(signal.filledAt || signal.issuedAt) || Date.now();
+      if (Date.now() - timestamp < 2700000) {
         this.deltaSignalFills.set(signal.asset, { signal, timestamp });
       }
       if (!permitsVenue(venue, 'website')) return;
@@ -1699,11 +1758,14 @@ export class App {
     }
 
     // Institutional Entry Zone Check:
-    // Only execute if live market price is sitting in the valid entry/pullback zone (at or better than limit entry)
-    // without breaching stop-loss or chasing towards target.
+    // Allow small 0.30% live-tick slippage tolerance beyond entry while strictly inside [SL, TP]
+    // and well before target (< 40% of move already captured).
+    const tpProgress = Math.abs(target - rawEntry) > 0
+      ? (direction === 'LONG' ? (livePrice - rawEntry) : (rawEntry - livePrice)) / Math.abs(target - rawEntry)
+      : 0;
     const isInEntryZone = direction === 'LONG'
-      ? (livePrice <= rawEntry && livePrice > stopLoss)
-      : (livePrice >= rawEntry && livePrice < stopLoss);
+      ? (livePrice > stopLoss && livePrice < target && livePrice <= rawEntry * 1.003 && tpProgress < 0.4)
+      : (livePrice < stopLoss && livePrice > target && livePrice >= rawEntry * 0.997 && tpProgress < 0.4);
 
     if (!isInEntryZone) {
       const isChasing = direction === 'LONG' ? (livePrice > rawEntry) : (livePrice < rawEntry);
@@ -1779,9 +1841,16 @@ export class App {
           window.dispatchEvent(new Event('delta-position-change'));
           this.ui.showToast('Delta Auto-Pilot', asset + ' order accepted (' + response.order.id + ')', 'success');
         } else if (response.skipped) {
+          console.info(`[Delta Auto-Pilot] Skipped ${asset}: ${response.skipped}`);
           if (response.capacity && this.lastDeltaCapacityReason !== response.skipped) {
             this.ui.showToast('Delta Auto-Pilot', response.skipped, 'info');
             this.lastDeltaCapacityReason = response.skipped;
+          } else if (
+            /margin|outside entry zone|leverage|unavailable/i.test(response.skipped) &&
+            (!this.lastDeltaSkipToastAt || Date.now() - this.lastDeltaSkipToastAt > 60000)
+          ) {
+            this.lastDeltaSkipToastAt = Date.now();
+            this.ui.showToast('Delta Auto-Pilot Note', `${asset}: ${response.skipped}`, 'info');
           }
           if (venue === 'delta' && response.capacity) return 'capacity';
         }
@@ -2376,21 +2445,39 @@ export class App {
     }
   }
 
-  loadSignalIntoOrderDesk(signal) {
+  async loadSignalIntoOrderDesk(signal) {
     if (!signal) return;
-    if (signal.asset !== this.currentAsset) {
-      this.switchAsset(signal.asset);
+    const isMobile = typeof window !== 'undefined' && window.innerWidth <= 900;
+    if (isMobile && typeof this.ui?.switchMobilePage === 'function') {
+      this.ui.switchMobilePage('strategy');
+    } else {
+      this.ui.switchPage('terminal');
     }
-    this.ui.switchPage('terminal');
+
+    const deskParams = {
+      asset: signal.asset,
+      direction: signal.direction,
+      orderType: 'LIMIT',
+      limitPrice: signal.entryPrice,
+      stopLoss: signal.stopLossPrice,
+      takeProfit: signal.takeProfitPrice
+    };
+
     if (this.ui.prefillOrderDesk) {
-      this.ui.prefillOrderDesk({
-        direction: signal.direction,
-        orderType: 'LIMIT',
-        limitPrice: signal.entryPrice,
-        stopLoss: signal.stopLossPrice,
-        takeProfit: signal.takeProfitPrice
-      });
+      this.ui.prefillOrderDesk(deskParams);
     }
+
+    if (signal.asset && signal.asset !== this.currentAsset) {
+      try {
+        await this.switchAsset(signal.asset);
+      } catch (e) {
+        console.warn('[App] Signal asset switch warning:', e.message);
+      }
+      if (this.ui.prefillOrderDesk) {
+        this.ui.prefillOrderDesk(deskParams);
+      }
+    }
+
     this.ui.showToast(
       '⚡ Order Desk Loaded',
       `${signal.asset} ${signal.direction} Limit Order @ ${signal.currencySymbol || '$'}${signal.entryPrice} loaded into desk with 1:${signal.riskReward} R:R.`,

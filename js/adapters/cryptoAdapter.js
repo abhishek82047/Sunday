@@ -294,11 +294,18 @@ export class CryptoAdapter extends MarketAdapter {
   async refreshCandles(asset, timeframe) {
     const symbol = this.symbolMap[asset] || `${asset}-USD`;
     const granularity = timeframe === '1H' ? 3600 : 300;
+    const ttlMs = timeframe === '1H' ? 90000 : 25000;
+    const existing = this.cache[asset]?.[timeframe];
+    const lastFetched = this.cache[asset]?.candleFetchedAt?.[timeframe] || 0;
+    const wasSynthetic = this.cache[asset]?.syntheticFlags?.[timeframe];
+    if (Array.isArray(existing) && existing.length >= 10 && !wasSynthetic && (Date.now() - lastFetched < ttlMs)) {
+      return existing;
+    }
     const url = `https://api.exchange.coinbase.com/products/${symbol}/candles?granularity=${granularity}`;
 
     try {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 2000);
+      const timeoutId = setTimeout(() => controller.abort(), 3500);
       const response = await fetch(url, { signal: controller.signal });
       clearTimeout(timeoutId);
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -323,12 +330,17 @@ export class CryptoAdapter extends MarketAdapter {
 
       this.cache[asset][timeframe] = candles;
       if (!this.cache[asset].syntheticFlags) this.cache[asset].syntheticFlags = {};
+      if (!this.cache[asset].candleFetchedAt) this.cache[asset].candleFetchedAt = {};
       this.cache[asset].syntheticFlags[timeframe] = false;
+      this.cache[asset].candleFetchedAt[timeframe] = Date.now();
       if (candles.length > 0) {
         this.cache[asset].price = candles[candles.length - 1].close;
       }
       return candles;
     } catch (err) {
+      if (Array.isArray(existing) && existing.length >= 10 && !wasSynthetic) {
+        return existing;
+      }
       console.warn(`[CryptoAdapter] Live fetch failed for ${asset} ${timeframe}, using synthetic:`, err.message);
       const fallbackCandles = this.generateSyntheticCandles(asset, timeframe);
       this.cache[asset][timeframe] = fallbackCandles;
