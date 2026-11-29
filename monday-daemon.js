@@ -798,14 +798,19 @@ class MondayAutoPilotDaemon {
 
     const lev = settings.leverage || 20;
     const balance = this.paperTrader.balance || 2000;
-    const riskUSD = +(balance * 0.01).toFixed(2); // Strict 1% institutional risk
+    const configuredMargin = Number(settings.marginUSD);
+    const marginUSD = (Number.isFinite(configuredMargin) && configuredMargin >= 0.1)
+      ? configuredMargin
+      : +(balance * 0.01).toFixed(2);
     const stopLossDistance = Math.abs(entry - stopLoss);
     if (stopLossDistance <= 0) return;
 
-    const rawPosSize = +(riskUSD / stopLossDistance).toFixed(4);
-    const posSize = Math.max(0.001, rawPosSize);
-    const notional = +(entry * posSize).toFixed(2);
-    const marginUSD = +(notional / lev).toFixed(2);
+    const notional = +(marginUSD * lev).toFixed(2);
+    const rawPos = notional / entry;
+    const posSize = entry >= 1000
+      ? +rawPos.toFixed(6)
+      : (entry >= 1 ? +rawPos.toFixed(4) : +rawPos.toFixed(2));
+    const riskUSD = +(Math.max(0.01, stopLossDistance * posSize)).toFixed(2);
     const rewardUSD = +(riskUSD * rr).toFixed(2);
 
     const liqPrice = this.derivativesEngine.calcLiquidationPrice({
@@ -855,16 +860,20 @@ class MondayAutoPilotDaemon {
     const dir = strategyResult.direction || 'LONG';
     const levels = strategyResult.levels;
     const lev = settings.leverage || 20;
-    const balance = this.paperTrader.balance;
-
-    const riskUSD = +(balance * 0.01).toFixed(2);
+    const balance = this.paperTrader.balance || 2000;
+    const configuredMargin = Number(settings.marginUSD);
+    const marginUSD = (Number.isFinite(configuredMargin) && configuredMargin >= 0.1)
+      ? configuredMargin
+      : +(balance * 0.01).toFixed(2);
     const stopLossDistance = Math.abs(currentPrice - levels.stopLoss);
     if (stopLossDistance <= 0) return;
 
-    const rawPosSize = +(riskUSD / stopLossDistance).toFixed(4);
-    const posSize = Math.max(0.001, rawPosSize);
-    const notional = +(currentPrice * posSize).toFixed(2);
-    const marginUSD = +(notional / lev).toFixed(2);
+    const notional = +(marginUSD * lev).toFixed(2);
+    const rawPos = notional / currentPrice;
+    const posSize = currentPrice >= 1000
+      ? +rawPos.toFixed(6)
+      : (currentPrice >= 1 ? +rawPos.toFixed(4) : +rawPos.toFixed(2));
+    const riskUSD = +(Math.max(0.01, stopLossDistance * posSize)).toFixed(2);
     const rewardUSD = +(riskUSD * (Number(levels.rrRatio) || 2.5)).toFixed(2);
 
     const liqPrice = this.derivativesEngine.calcLiquidationPrice({

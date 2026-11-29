@@ -12,13 +12,16 @@ export class DeltaIndiaAdapter {
   }
 
   getClient() {
-    const auth = window.app?.auth;
+    const auth = (window.__AI_COPILOT_APP__ || window.mondayApp || window.app)?.authManager || window.app?.auth;
     if (auth?.supabaseClient) return auth.supabaseClient;
     if (window.supabase && window.MONDAY_SUPABASE_CONFIG) {
-      return window.supabase.createClient(
-        window.MONDAY_SUPABASE_CONFIG.url,
-        window.MONDAY_SUPABASE_CONFIG.anonKey
-      );
+      if (!this._fallbackClient) {
+        this._fallbackClient = window.supabase.createClient(
+          window.MONDAY_SUPABASE_CONFIG.url,
+          window.MONDAY_SUPABASE_CONFIG.anonKey
+        );
+      }
+      return this._fallbackClient;
     }
     return null;
   }

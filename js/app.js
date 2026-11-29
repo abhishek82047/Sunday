@@ -746,21 +746,26 @@ export class App {
         // ⚡ Immediate Auto-Pilot Execution for Active Tradeable Signals
         if (this.autoPilotEnabled && this.controlsLoadedFor === this.authManager.getUserId()) {
           const settings = this.getAutoPilotSettings();
+          const currentTarget = this.getAutoPilotTarget();
+          const seenFillAssets = new Set();
+          let queuedDeltaFill = false;
           for (const cs of cloudSignals) {
-            if (this.paperTrader.openPositions.length >= settings.maxTrades) break;
-            const alreadyOpen = this.paperTrader.openPositions.some(p => p.asset === cs.asset);
+            if (!cs || !cs.asset || seenFillAssets.has(cs.asset)) continue;
+            if (currentTarget === 'website' && this.paperTrader.openPositions.length >= settings.maxTrades) break;
+            const alreadyOpen = currentTarget === 'website' && this.paperTrader.openPositions.some(p => p.asset === cs.asset);
             if (cs.status === 'SIGNAL_ACTIVE' && !alreadyOpen) {
               const adapter = this.getActiveAdapter();
-              const curP = adapter ? adapter.getCurrentPrice(cs.asset) : Number(cs.entry_price);
+              const curP = (adapter ? adapter.getCurrentPrice(cs.asset) : 0) || Number(cs.entry_price);
               const isLong = (cs.direction || 'LONG').toUpperCase() === 'LONG';
               const slP = Number(cs.stop_loss);
               const tpP = Number(cs.target_price);
               const inZone = isLong ? (curP > slP && curP < tpP) : (curP < slP && curP > tpP);
               if (inZone) {
+                seenFillAssets.add(cs.asset);
                 let sigMeta = {};
                 try { sigMeta = typeof cs.strategy === 'string' ? JSON.parse(cs.strategy) : (cs.strategy || {}); } catch {}
                 const createdMs = cs.created_at ? new Date(cs.created_at).getTime() : Date.now();
-                this.handleAutoPilotSignalFill({
+                await this.handleAutoPilotSignalFill({
                   id: cs.id,
                   asset: cs.asset,
                   direction: cs.direction,
@@ -768,12 +773,21 @@ export class App {
                   stopLossPrice: slP,
                   takeProfitPrice: tpP,
                   riskReward: Number(cs.rr_ratio) || 2.5,
+                  confluenceScore: Number(sigMeta.confluenceScore) || 85,
                   filledAt: sigMeta.filledAt || createdMs,
                   issuedAt: sigMeta.issuedAt || createdMs,
                   status: 'ACTIVE'
                 });
+                if (currentTarget !== 'website') queuedDeltaFill = true;
               }
             }
+          }
+          if (queuedDeltaFill && !this.isAutoPilotScanning) {
+            setTimeout(() => {
+              if (this.autoPilotEnabled && typeof this.scanAndExecuteAutoPilot === 'function') {
+                this.scanAndExecuteAutoPilot().catch(() => {});
+              }
+            }, 150);
           }
         }
       }
@@ -1250,10 +1264,10 @@ export class App {
         const coreMarkets = this.cryptoAdapter?.allMarkets ? this.cryptoAdapter.allMarkets.slice(0, 40).map(m => m.baseAsset) : ['BTC', 'ETH', 'SOL'];
         const starred = this.ui?.getStarredAssets?.('Crypto') || [];
         const sigAssets = (this.signalEngine?.getSignals?.('ALL') || [])
-          .filter(s => s.status === 'ACTIVE' || s.status === 'PENDING')
+          .filter(s => ['ACTIVE', 'PENDING', 'SIGNAL_ACTIVE', 'SIGNAL_PENDING'].includes(s.status))
           .map(s => s.asset);
         const fillAssets = this.deltaSignalFills ? Array.from(this.deltaSignalFills.keys()) : [];
-        baseCandidates = Array.from(new Set([...coreMarkets, ...starred, ...sigAssets, ...fillAssets]));
+        baseCandidates = Array.from(new Set([...fillAssets, ...sigAssets, ...coreMarkets, ...starred]));
       }
       const candidateAssets = this.currentAsset
         ? [this.currentAsset, ...baseCandidates.filter(a => a !== this.currentAsset)]
@@ -1284,7 +1298,7 @@ export class App {
 
           let { strategyResult } = evalData;
           const fill = venue !== 'website' && this.deltaSignalFills?.get(asset);
-          const fillActive = fill && (Date.now() - fill.timestamp < 2700000);
+          const fillActive = fill && (Date.now() - fill.timestamp < 14400000);
           if (fill && !fillActive) {
             this.deltaSignalFills.delete(asset);
           }
@@ -1303,8 +1317,10 @@ export class App {
             const insideSig = isLongSig ? (liveP > sigSl && liveP < sigTp) : (liveP < sigSl && liveP > sigTp);
             const rrOk = Number(sig.riskReward || 2.0) >= settings.minRR;
             if (insideSig && rrOk) {
+              const signalConfluence = Math.max(strategyResult.confluenceScore || 0, Number(sig.confluenceScore) || 85);
               strategyResult = {
                 ...strategyResult,
+                confluenceScore: signalConfluence,
                 direction: sig.direction,
                 htfTrend: { ...(strategyResult.htfTrend || {}), direction: isLongSig ? 'BULLISH' : 'BEARISH' },
                 levels: {
@@ -1374,6 +1390,21 @@ export class App {
       const eligibleSetups = validSwarm
         .filter(r => r.isEligible)
         .sort((a, b) => b.confluenceScore - a.confluenceScore);
+
+      if (eligibleSetups.length === 0 && validSwarm.length > 0 && !this.isBooting) {
+        const nowTs = Date.now();
+        if (!this.lastNoSetupToastAt || nowTs - this.lastNoSetupToastAt > 120000) {
+          this.lastNoSetupToastAt = nowTs;
+          const best = validSwarm.reduce((m, c) => (c.confluenceScore > (m?.confluenceScore || 0) ? c : m), null);
+          if (best && settings.minConfluence >= 85 && best.confluenceScore < settings.minConfluence) {
+            this.ui?.showToast?.(
+              'Auto-Pilot Scanning',
+              `No setup hit ${settings.minConfluence}% Confluence yet (best: ${best.asset} ${best.confluenceScore}%). Set Min Confluence to 75%–80% for more entries.`,
+              'info'
+            );
+          }
+        }
+      }
 
       for (const setup of eligibleSetups) {
         if (!this.autoPilotEnabled) break;
@@ -1557,7 +1588,7 @@ export class App {
     if (venue !== 'website') {
       this.deltaSignalFills ??= new Map();
       const timestamp = Number(signal.filledAt || signal.issuedAt) || Date.now();
-      if (Date.now() - timestamp < 2700000) {
+      if (Date.now() - timestamp < 14400000) {
         this.deltaSignalFills.set(signal.asset, { signal, timestamp });
       }
       if (!permitsVenue(venue, 'website')) return;
@@ -1758,14 +1789,14 @@ export class App {
     }
 
     // Institutional Entry Zone Check:
-    // Allow small 0.30% live-tick slippage tolerance beyond entry while strictly inside [SL, TP]
-    // and well before target (< 40% of move already captured).
+    // Allow up to 1.0% live-tick slippage/retracement tolerance beyond entry while strictly inside [SL, TP]
+    // and well before target (< 35% of move already captured).
     const tpProgress = Math.abs(target - rawEntry) > 0
       ? (direction === 'LONG' ? (livePrice - rawEntry) : (rawEntry - livePrice)) / Math.abs(target - rawEntry)
       : 0;
     const isInEntryZone = direction === 'LONG'
-      ? (livePrice > stopLoss && livePrice < target && livePrice <= rawEntry * 1.003 && tpProgress < 0.4)
-      : (livePrice < stopLoss && livePrice > target && livePrice >= rawEntry * 0.997 && tpProgress < 0.4);
+      ? (livePrice > stopLoss && livePrice < target && livePrice <= rawEntry * 1.01 && tpProgress < 0.35)
+      : (livePrice < stopLoss && livePrice > target && livePrice >= rawEntry * 0.99 && tpProgress < 0.35);
 
     if (!isInEntryZone) {
       const isChasing = direction === 'LONG' ? (livePrice > rawEntry) : (livePrice < rawEntry);
@@ -1846,8 +1877,7 @@ export class App {
             this.ui.showToast('Delta Auto-Pilot', response.skipped, 'info');
             this.lastDeltaCapacityReason = response.skipped;
           } else if (
-            /margin|outside entry zone|leverage|unavailable/i.test(response.skipped) &&
-            (!this.lastDeltaSkipToastAt || Date.now() - this.lastDeltaSkipToastAt > 60000)
+            !this.lastDeltaSkipToastAt || Date.now() - this.lastDeltaSkipToastAt > 45000
           ) {
             this.lastDeltaSkipToastAt = Date.now();
             this.ui.showToast('Delta Auto-Pilot Note', `${asset}: ${response.skipped}`, 'info');

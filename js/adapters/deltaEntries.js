@@ -81,7 +81,10 @@ export class DeltaEntries {
     if (occupied.size >= maxTrades) return { skipped: 'Delta position limit reached', capacity: true };
     if (occupied.has(symbol)) return { skipped: 'Existing Delta exposure' };
     const available = Number(wallet.result.find(w => w.asset_symbol === 'USD')?.available_balance);
-    if (!(available - reserved >= margin)) return { skipped: 'Insufficient available USD margin', capacity: true };
+    if (!(available - reserved >= margin)) {
+      const availStr = Number.isFinite(available) ? `$${available.toFixed(2)}` : '$0.00';
+      return { skipped: `Insufficient USD margin on Delta (${availStr} avail, need $${margin})`, capacity: true };
+    }
 
     const quote = await request('GET', '/v2/tickers/' + product.symbol);
     const price = Number(long ? quote.result?.quotes?.best_ask : quote.result?.quotes?.best_bid);
@@ -89,11 +92,14 @@ export class DeltaEntries {
     const tick = Number(product.tick_size);
     const commission = Number(product.taker_commission_rate);
     if (!(price > 0 && unit > 0 && tick > 0 && commission >= 0)) return { skipped: 'Missing executable quote or contract specification' };
-    const align = v => Number((Math.round(v / tick) * tick).toPrecision(12));
+    const tickDecimals = Math.min(10, (String(product.tick_size).split('.')[1] || '').length);
+    const align = v => Number((Math.round(v / tick) * tick).toFixed(tickDecimals));
     const sl = align(stop), tp = align(target);
-    // Allow a small 0.35% cross-exchange basis/spread buffer while still rejecting extended moves (>= 40% to target).
-    const maxLongEntry = Math.min(tp, entry * 1.0035, entry + (tp - entry) * 0.4);
-    const minShortEntry = Math.max(tp, entry * 0.9965, entry - (entry - tp) * 0.4);
+    const slStr = sl >= 1e-6 ? String(sl) : sl.toFixed(tickDecimals);
+    const tpStr = tp >= 1e-6 ? String(tp) : tp.toFixed(tickDecimals);
+    // Allow up to 1.0% cross-exchange basis/spread tolerance while strictly rejecting moves >= 35% to target.
+    const maxLongEntry = Math.min(tp, entry * 1.01, entry + (tp - entry) * 0.35);
+    const minShortEntry = Math.max(tp, entry * 0.99, entry - (entry - tp) * 0.35);
     if (!(long ? sl < price && price <= maxLongEntry && price < tp : tp < price && price >= minShortEntry && price < sl)) {
       return { skipped: 'Delta quote outside entry zone' };
     }
@@ -110,7 +116,7 @@ export class DeltaEntries {
     this.reservations.set(user + ':' + symbol, { user, symbol, margin, until: Date.now() + 60000 });
     const placed = await request('POST', '/v2/orders', { client_order_id: id, product_id: product.id,
       side: long ? 'buy' : 'sell', size, order_type: 'market_order',
-      bracket_stop_loss_price: String(sl), bracket_take_profit_price: String(tp) });
+      bracket_stop_loss_price: slStr, bracket_take_profit_price: tpStr });
     if (!placed.result?.id) throw new Error('Delta order acknowledgement unavailable');
     return { order: placed.result, usedSlots: occupied.size + 1 };
   }
