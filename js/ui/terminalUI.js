@@ -63,6 +63,7 @@ export class TerminalUI {
     }
 
     // Financial Passbook & Calendar Filter State
+    this.passbookSource = 'website';
     this.passbookCurrentMonth = 'THIS_MONTH';
     this.passbookFilterType = 'ALL';
     const nowCal = new Date();
@@ -4524,7 +4525,7 @@ export class TerminalUI {
     if (!this.callbacks.onGetFinancialLedger) return;
 
     const filterMonth = this.passbookCurrentMonth || 'THIS_MONTH';
-    const ledger = this.callbacks.onGetFinancialLedger(filterMonth);
+    const ledger = this.callbacks.onGetFinancialLedger(filterMonth, this.passbookSource || 'website');
     if (!ledger) return;
 
     this._lastLedgerTrades = ledger.allTrades || ledger.trades || [];
@@ -4703,11 +4704,24 @@ export class TerminalUI {
     if (!feedContainer) return;
 
     if (filteredTrades.length === 0) {
+      const isDeltaMode = this.passbookSource === 'delta';
+      const emptyTitle = ledger.loading
+        ? 'Loading live Delta Exchange India statement...'
+        : ledger.error
+          ? `Delta ledger unavailable: ${ledger.error}`
+          : isDeltaMode
+            ? 'No settled Delta trades found for this period.'
+            : 'No settled trades found for this period.';
+      const emptySub = ledger.loading
+        ? 'Reconstructing closed trades, brokerage fees & 18% GST from your Delta India account.'
+        : ledger.error
+          ? 'Verify your Delta API key in Settings or tap Refresh Delta to retry.'
+          : 'Completed orders with Delta exchange fees & 18% GST will appear here.';
       feedContainer.innerHTML = `
         <div class="passbook-empty-state">
-          <i class="ph ph-receipt"></i>
-          <div>No settled trades found for this period.</div>
-          <div style="font-size: 0.72rem; color: #64748b; margin-top: 4px;">Completed orders with Delta exchange fees & 18% GST will appear here.</div>
+          <i class="ph ${ledger.loading ? 'ph-spinner ph-spin' : ledger.error ? 'ph-warning-circle' : 'ph-receipt'}"></i>
+          <div>${emptyTitle}</div>
+          <div style="font-size: 0.72rem; color: #64748b; margin-top: 4px;">${emptySub}</div>
         </div>
       `;
       return;
@@ -4845,7 +4859,7 @@ export class TerminalUI {
             </div>
             <div class="receipt-itemized-list">
               <div class="receipt-line">
-                <span>Gross Trading PnL (E: $${Number(trade.entry).toLocaleString()} → M: $${Number(trade.exitPrice || trade.entry).toLocaleString()})</span>
+                <span>Gross Trading PnL (E: ${this.formatPrice(trade.entry, '$')} → M: ${this.formatPrice(trade.exitPrice || trade.entry, '$')})</span>
                 <span class="val ${isGrossProfit ? 'text-bullish' : isLoss ? 'text-bearish' : ''}">${isGrossProfit ? '+' : isLoss ? '-' : ''}$${Math.abs(gross).toFixed(2)}</span>
               </div>
               <div class="receipt-line sub-fee">

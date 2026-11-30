@@ -1,6 +1,8 @@
 import { syncPreferences } from './engine/accountPreferences.js';
 import { readTarget, writeTarget, permitsVenue } from './engine/autoPilotTarget.js';
 import { ReversalMonitor } from './paperTrading/reversalMonitor.js';
+import { buildFinancialLedger } from './paperTrading/ledgerSummary.js';
+import { reconstructDeltaTrades } from './adapters/deltaLedger.js';
 import { CryptoAdapter } from './adapters/cryptoAdapter.js';
 import { StrategyEngine } from './engine/strategyEngine.js';
 import { HistoricalContextEngine } from './engine/historicalEngine.js';
@@ -104,7 +106,9 @@ export class App {
         await this.syncWithSupabaseCloud(true);
         this.ui.showToast('✅ Cloud Synchronized', 'All positions, ledger trades and balance match Supabase Cloud.', 'success');
       },
-      onGetFinancialLedger: (month) => this.paperTrader.getFinancialLedger(month),
+      onGetFinancialLedger: (month, source) => (source === 'delta'
+        ? this.getDeltaFinancialLedger(month)
+        : this.paperTrader.getFinancialLedger(month)),
       onThemeChange: (theme) => this.chartManager.setTheme(theme),
       onSignIn: async (email, password) => {
         const res = await this.authManager.signInWithEmail(email, password);
@@ -755,7 +759,7 @@ export class App {
             : Math.max(0, this.paperTrader.balance - (liveMetrics.usedMargin || 0));
           this.ui.refreshDerivativesOrderDesk();
         }
-        if (this.ui.currentSaaSPage === 'passbook' && this.ui.renderFinancialPassbook) {
+        if (this.ui.currentSaaSPage === 'passbook' && this.ui.renderFinancialPassbook && this.ui.passbookSource !== 'delta') {
           this.ui.renderFinancialPassbook();
         }
         const restoredPortfolioCount = cloudOpenMap.size + cloudClosedMap.size;
@@ -2652,6 +2656,73 @@ export class App {
       `${signal.asset} ${signal.direction} Limit Order @ ${signal.currencySymbol || '$'}${signal.entryPrice} loaded into desk with 1:${signal.riskReward} R:R.`,
       'info'
     );
+  }
+
+  getDeltaFinancialLedger(filterMonth = 'THIS_MONTH') {
+    const state = this.deltaPassbookState || { trades: [], loading: false, error: null, walletBalance: null };
+    const ledger = buildFinancialLedger(state.trades || [], filterMonth);
+    return {
+      ...ledger,
+      source: 'delta',
+      loading: Boolean(state.loading),
+      error: state.error || null,
+      walletBalance: state.walletBalance ?? null
+    };
+  }
+
+  async loadDeltaPassbookHistory(force = false) {
+    this.deltaPassbookState ??= { trades: [], fills: [], walletBalance: null, loading: false, error: null, loadedAt: 0 };
+    const state = this.deltaPassbookState;
+    if (!force && state.loadedAt && (Date.now() - state.loadedAt < 5000) && state.trades.length > 0) {
+      if (this.ui?.currentSaaSPage === 'passbook' && this.ui?.passbookSource === 'delta') {
+        this.ui.renderFinancialPassbook();
+      }
+      return state;
+    }
+
+    state.loading = true;
+    state.error = null;
+    if (this.ui?.passbookSource === 'delta') {
+      this.ui.renderFinancialPassbook();
+    }
+
+    try {
+      const res = await window.deltaIndiaAdapter.getHistory();
+      const rawFills = Array.isArray(res?.fills) ? res.fills : [];
+      const trades = Array.isArray(res?.trades)
+        ? res.trades
+        : reconstructDeltaTrades({
+            fills: rawFills,
+            balances: Number.isFinite(Number(res?.walletBalance))
+              ? [{ asset_symbol: 'USD', balance: res.walletBalance }]
+              : [],
+            defaultLeverage: this.getAutoPilotSettings().leverage
+          }).trades;
+
+      state.fills = rawFills;
+      state.trades = trades;
+      state.walletBalance = Number.isFinite(Number(res?.walletBalance)) ? Number(res.walletBalance) : null;
+      state.loadedAt = Date.now();
+      state.error = null;
+
+      const walletPill = document.getElementById('delta_pb_wallet_pill');
+      if (walletPill) {
+        if (state.walletBalance !== null) {
+          walletPill.textContent = `Wallet: $${state.walletBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+          walletPill.hidden = false;
+        } else {
+          walletPill.hidden = true;
+        }
+      }
+    } catch (err) {
+      state.error = err?.message || 'Could not load Delta India trade history';
+    } finally {
+      state.loading = false;
+      if (this.ui?.passbookSource === 'delta') {
+        this.ui.renderFinancialPassbook();
+      }
+    }
+    return state;
   }
 }
 

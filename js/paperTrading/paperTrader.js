@@ -3,6 +3,8 @@
  * Manages virtual account, active positions, automated journal recording,
  * and comprehensive performance analytics (Win Rate, Total R, Profit Factor, Drawdown).
  */
+import { buildFinancialLedger } from './ledgerSummary.js';
+
 // Delta Exchange Futures Fee Matrix (Standard Tier-1 Derivatives)
 export const DELTA_FEE_RATES = {
   TAKER: 0.0005, // 0.05% for Market / Taker orders
@@ -835,81 +837,7 @@ export class PaperTrader {
 
   getFinancialLedger(filterMonth = 'ALL') {
     const closed = this.trades.filter(t => t.status === 'CLOSED');
-    
-    const now = new Date();
-    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-    const currentMonthKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-
-    // Group / filter by period: TODAY, THIS_MONTH, specific YYYY-MM, or ALL
-    const filtered = closed.filter(t => {
-      if (filterMonth === 'ALL') return true;
-      const cTime = t.closedAt ? new Date(t.closedAt).getTime() : 0;
-      if (filterMonth === 'TODAY') {
-        return cTime >= startOfToday;
-      }
-      const d = new Date(t.closedAt || Date.now());
-      const monthKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-      if (filterMonth === 'THIS_MONTH') {
-        return monthKey === currentMonthKey;
-      }
-      if (typeof filterMonth === 'string' && filterMonth.startsWith('DATE:')) {
-        const targetDate = filterMonth.replace('DATE:', '');
-        const dateKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-        return dateKey === targetDate;
-      }
-      return monthKey === filterMonth;
-    });
-
-    const totalTrades = filtered.length;
-    const wins = filtered.filter(t => t.result === 'WIN' || (Number(t.pnlUSD || 0) > 0));
-    const losses = filtered.filter(t => t.result === 'LOSS' || t.result === 'LIQUIDATED' || (Number(t.pnlUSD || 0) < 0));
-    const breakevens = filtered.filter(t => t.result === 'BREAKEVEN' || (Number(t.pnlUSD || 0) === 0 && t.result !== 'LIQUIDATED'));
-
-    const totalBrokerage = +filtered.reduce((acc, t) => {
-      const b = Number(t.brokerageFeeUSD !== undefined ? t.brokerageFeeUSD : (t.totalFeesUSD ? +(t.totalFeesUSD / 1.18).toFixed(2) : (t.feesUSD ? +(t.feesUSD / 1.18).toFixed(2) : 0)));
-      return acc + b;
-    }, 0).toFixed(2);
-    const totalGST = +filtered.reduce((acc, t) => {
-      const g = Number(t.gstUSD !== undefined ? t.gstUSD : (t.totalFeesUSD ? +(t.totalFeesUSD - (t.totalFeesUSD / 1.18)).toFixed(2) : (t.feesUSD ? +(t.feesUSD - (t.feesUSD / 1.18)).toFixed(2) : 0)));
-      return acc + g;
-    }, 0).toFixed(2);
-    const totalCharges = +(totalBrokerage + totalGST).toFixed(2);
-    const netSettledPnl = +filtered.reduce((acc, t) => acc + (Number(t.pnlUSD) || 0), 0).toFixed(2);
-    // Double-entry accounting: Gross PnL minus Charges equals Net Settled to the penny
-    const totalGrossPnl = +(netSettledPnl + totalCharges).toFixed(2);
-    const winRate = totalTrades > 0 ? +((wins.length / totalTrades) * 100).toFixed(1) : 0;
-
-    // Available month options extracted from history
-    const monthsSet = new Set();
-    closed.forEach(t => {
-      const d = new Date(t.closedAt || Date.now());
-      const monthKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-      monthsSet.add(monthKey);
-    });
-
-    const availableMonths = Array.from(monthsSet).sort().reverse().map(key => {
-      const [year, month] = key.split('-');
-      const dateObj = new Date(Number(year), Number(month) - 1, 1);
-      const label = dateObj.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
-      return { key, label, isCurrent: key === currentMonthKey };
-    });
-
-    return {
-      filterMonth,
-      availableMonths,
-      totalTrades,
-      winCount: wins.length,
-      lossCount: losses.length,
-      breakevenCount: breakevens.length,
-      winRate,
-      totalGrossPnl,
-      totalBrokerage,
-      totalGST,
-      totalCharges,
-      netSettledPnl,
-      trades: filtered,
-      allTrades: closed
-    };
+    return buildFinancialLedger(closed, filterMonth);
   }
 
   getAnalytics() {

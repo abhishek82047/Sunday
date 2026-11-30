@@ -2127,6 +2127,10 @@
                 <button type="button" id="pb_src_website_btn" style="padding:5px 12px; font-size:0.75rem; font-weight:700; border-radius:6px; border:none; cursor:pointer; background:rgba(16,185,129,0.22); color:#34d399;">Website</button>
                 <button type="button" id="pb_src_delta_btn" style="padding:5px 12px; font-size:0.75rem; font-weight:700; border-radius:6px; border:none; cursor:pointer; background:transparent; color:#94a3b8;">Delta India</button>
               </div>
+              <span id="delta_pb_wallet_pill" style="display:inline-flex; align-items:center; gap:6px; padding:5px 10px; border-radius:6px; font-size:0.74rem; font-weight:700; background:rgba(249,115,22,0.14); border:1px solid rgba(249,115,22,0.35); color:#fdba74;" hidden></span>
+              <button type="button" id="btn_delta_refresh_passbook" title="Refresh live Delta Exchange India statement" style="background: rgba(249, 115, 22, 0.14); border: 1px solid rgba(249, 115, 22, 0.35); color: #fb923c; padding: 6px 14px; border-radius: 6px; font-size: 0.75rem; font-weight: 600; cursor: pointer; display: flex; align-items: center; gap: 6px; transition: all 0.2s;">
+                <i class="ph-bold ph-arrows-clockwise"></i> <span>Refresh Delta</span>
+              </button>
               <button class="btn-sync-cloud-ledger" id="btn_sync_cloud_passbook" type="button" title="Sync with Supabase Cloud" style="background: rgba(14, 165, 233, 0.12); border: 1px solid rgba(14, 165, 233, 0.35); color: #38bdf8; padding: 6px 14px; border-radius: 6px; font-size: 0.75rem; font-weight: 600; cursor: pointer; display: flex; align-items: center; gap: 6px; transition: all 0.2s;">
                 <i class="ph-bold ph-cloud-arrow-up"></i> <span class="sync-cloud-btn-text">Sync to Cloud</span>
               </button>
@@ -2135,47 +2139,6 @@
               </button>
             </div>
           </div>
-
-          <section id="delta_passbook_container" aria-label="Delta India passbook" hidden>
-            <div class="passbook-monthly-card">
-              <div class="passbook-filter-bar">
-                <label class="passbook-select-group"><i class="ph ph-calendar"></i> Statement period
-                  <select class="cal-select" id="delta_pb_period"><option value="">Latest fills</option></select>
-                </label>
-                <button type="button" class="btn-secondary" id="delta_pb_refresh_btn"><i class="ph ph-arrows-clockwise"></i> Refresh</button>
-              </div>
-              <div class="passbook-audit-grid">
-                <div class="audit-stat-box"><span class="audit-lbl">Trade fills</span><b class="audit-val" data-stat="fills">—</b></div>
-                <div class="audit-stat-box"><span class="audit-lbl">Buy fills</span><b class="audit-val" data-stat="buys">—</b></div>
-                <div class="audit-stat-box"><span class="audit-lbl">Sell fills</span><b class="audit-val" data-stat="sells">—</b></div>
-                <div class="audit-stat-box"><span class="audit-lbl">Markets</span><b class="audit-val" data-stat="markets">—</b></div>
-              </div>
-            </div>
-            <div class="passbook-feed-heading"><span><i class="ph ph-list-dashes"></i> Transaction Ledger &amp; Receipts</span>
-              <span class="feed-count-tag" id="delta_pb_count"></span>
-            </div>
-            <div class="passbook-transactions-feed" id="delta_pb_feed"></div>
-            <p role="status" class="passbook-empty-state" id="delta_pb_status" hidden></p>
-            <template id="delta_pb_receipt">
-              <article class="passbook-txn-card">
-                <button class="passbook-txn-header" type="button" aria-expanded="false">
-                  <span class="txn-left-col"><span class="txn-meta-group">
-                    <span class="txn-asset-row"><b class="txn-asset-name"></b><span class="txn-direction-badge"></span></span>
-                    <span class="txn-timestamp"></span>
-                  </span></span>
-                  <span class="txn-right-col"><span class="txn-amount-group"><span class="txn-net-amount"></span>
-                    <span class="txn-post-balance">Fill price</span></span><i class="ph ph-caret-down txn-chevron"></i></span>
-                </button>
-                <div class="passbook-receipt-drawer" hidden><div class="receipt-title-row">Execution receipt</div>
-                  <div class="receipt-itemized-list">
-                    <div class="receipt-line"><span>Contracts</span><b data-field="size"></b></div>
-                    <div class="receipt-line"><span>Commission</span><b data-field="commission"></b></div>
-                    <div class="receipt-line"><span>Fill ID</span><b data-field="id"></b></div>
-                  </div>
-                </div>
-              </article>
-            </template>
-          </section>
 
           <!-- 365-Day GitHub-Style PnL Yearbook Card -->
           <div class="yearbook-heatmap-card" id="yearbook_heatmap_card">
@@ -3836,108 +3799,59 @@
         if (hookPositionsRender()) clearInterval(posHookTimer);
       }, 400);
 
-      // 5. Passbook View Toggle (Website vs Delta India)
+      // 5. Passbook View Toggle (Website vs Delta India — Unified Website Ledger UI)
       const pbWebBtn = document.getElementById('pb_src_website_btn');
       const pbDeltaBtn = document.getElementById('pb_src_delta_btn');
-      const deltaPbContainer = document.getElementById('delta_passbook_container');
+      const pbRefreshDeltaBtn = document.getElementById('btn_delta_refresh_passbook');
       const pbPageContainer = document.querySelector('#view_passbook .passbook-page-container');
 
-      const period = deltaPbContainer.querySelector('#delta_pb_period');
-      const feed = deltaPbContainer.querySelector('#delta_pb_feed');
-      const status = deltaPbContainer.querySelector('#delta_pb_status');
-      const refresh = deltaPbContainer.querySelector('#delta_pb_refresh_btn');
-      const dateFormat = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short' });
-      const monthFormat = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', month: 'long', year: 'numeric' });
-      const numberFormat = new Intl.NumberFormat('en-US', { maximumSignificantDigits: 15 });
-      const formatNumber = value => value != null && value !== '' && Number.isFinite(Number(value)) ? numberFormat.format(value) : '—';
-      let fills = [];
-      let requestId = 0;
-
-      function renderDeltaLedger() {
-        const rows = fills.filter(row => !period.value || row.month === period.value);
-        const stats = { fills: rows.length, buys: 0, sells: 0, markets: 0 };
-        const markets = new Set();
-        const fragment = document.createDocumentFragment();
-        for (const { fill, date } of rows) {
-          const card = document.getElementById('delta_pb_receipt').content.cloneNode(true);
-          const symbol = fill.product_symbol || fill.product?.symbol;
-          if (symbol) markets.add(symbol);
-          const badge = card.querySelector('.txn-direction-badge');
-          if (fill.side === 'buy' || fill.side === 'sell') {
-            const buy = fill.side === 'buy';
-            stats[buy ? 'buys' : 'sells']++;
-            badge.classList.add(buy ? 'long' : 'short');
-          }
-          badge.textContent = fill.side?.toUpperCase() || '—';
-          card.querySelector('.txn-asset-name').textContent = symbol || '—';
-          card.querySelector('.txn-timestamp').textContent = date ? dateFormat.format(date) + ' IST' : 'Time unavailable';
-          const price = formatNumber(fill.price);
-          card.querySelector('.txn-net-amount').textContent = price === '—' ? price : '$' + price;
-          card.querySelector('[data-field=size]').textContent = formatNumber(fill.size);
-          card.querySelector('[data-field=commission]').textContent = formatNumber(fill.commission) +
-            (fill.commission_asset_symbol ? ' ' + fill.commission_asset_symbol : '');
-          card.querySelector('[data-field=id]').textContent = fill.id ?? '—';
-          fragment.append(card);
-        }
-        stats.markets = markets.size;
-        for (const el of deltaPbContainer.querySelectorAll('[data-stat]')) el.textContent = stats[el.dataset.stat];
-        document.getElementById('delta_pb_count').textContent = rows.length + (rows.length === 1 ? ' fill' : ' fills');
-        feed.replaceChildren(fragment);
-        status.hidden = rows.length > 0;
-        status.textContent = rows.length ? '' : 'No Delta trade fills for this period.';
-      }
-
-      async function loadDeltaHistory() {
-        const id = ++requestId;
-        refresh.disabled = true;
-        status.hidden = false;
-        status.textContent = 'Loading Delta trade fills…';
+      const refreshDeltaPassbookNow = async (force = true) => {
+        const app = window.app || window.__AI_COPILOT_APP__;
+        if (!app || typeof app.loadDeltaPassbookHistory !== 'function') return;
+        if (pbRefreshDeltaBtn) pbRefreshDeltaBtn.disabled = true;
         try {
-          const res = await adapter.getHistory();
-          if (id !== requestId) return;
-          fills = (res.fills || []).map(fill => {
-            const raw = fill.created_at;
-            const digits = String(raw ?? '');
-            let stamp = /^\d+$/.test(digits) ? Number(raw) : Date.parse(raw);
-            if (/^\d{16,}$/.test(digits)) stamp /= 1000;
-            if (/^\d{10}$/.test(digits)) stamp *= 1000;
-            const date = Number.isFinite(stamp) ? new Date(stamp) : null;
-            return { fill, date, month: date ? monthFormat.format(date) : '' };
-          }).sort((a,b) => Number(b.date) - Number(a.date));
-          const selected = period.value;
-          const months = [...new Set(fills.map(row => row.month).filter(Boolean))];
-          period.replaceChildren(new Option('Latest fills', ''), ...months.map(m => new Option(m, m)));
-          period.value = months.includes(selected) ? selected : '';
-          renderDeltaLedger();
-        } catch (err) {
-          if (id === requestId) status.textContent = 'Delta history could not refresh. ' + err.message;
+          await app.loadDeltaPassbookHistory(force);
         } finally {
-          if (id === requestId) refresh.disabled = false;
+          if (pbRefreshDeltaBtn) pbRefreshDeltaBtn.disabled = false;
         }
-      }
+      };
 
-      refresh.addEventListener('click', loadDeltaHistory);
-      period.addEventListener('change', renderDeltaLedger);
-      feed.addEventListener('click', event => {
-        const button = event.target.closest('.passbook-txn-header');
-        if (!button) return;
-        const card = button.closest('.passbook-txn-card');
-        const expanded = card.classList.toggle('expanded');
-        button.setAttribute('aria-expanded', expanded);
-        card.querySelector('.passbook-receipt-drawer').hidden = !expanded;
-      });
+      const selectPassbookSource = (delta) => {
+        pbPageContainer?.classList.toggle('delta-selected', delta);
+        pbWebBtn?.setAttribute('aria-pressed', String(!delta));
+        pbDeltaBtn?.setAttribute('aria-pressed', String(delta));
+        const app = window.app || window.__AI_COPILOT_APP__;
+        if (app?.ui) {
+          app.ui.passbookSource = delta ? 'delta' : 'website';
+          app.ui.passbookCurrentMonth = 'THIS_MONTH';
+          app.ui.passbookFilterType = 'ALL';
+          app.ui.renderFinancialPassbook();
+        }
+        if (delta) refreshDeltaPassbookNow(true);
+      };
 
-      function selectPassbookSource(delta) {
-        pbPageContainer.classList.toggle('delta-selected', delta);
-        deltaPbContainer.hidden = !delta;
-        pbWebBtn.setAttribute('aria-pressed', !delta);
-        pbDeltaBtn.setAttribute('aria-pressed', delta);
-        if (delta) loadDeltaHistory();
-        else ++requestId;
-      }
-      pbWebBtn.addEventListener('click', () => selectPassbookSource(false));
-      pbDeltaBtn.addEventListener('click', () => selectPassbookSource(true));
+      pbWebBtn?.addEventListener('click', () => selectPassbookSource(false));
+      pbDeltaBtn?.addEventListener('click', () => selectPassbookSource(true));
+      pbRefreshDeltaBtn?.addEventListener('click', () => refreshDeltaPassbookNow(true));
       selectPassbookSource(false);
+
+      // Refresh Delta passbook automatically whenever user opens Passbook while Delta India is selected
+      const hookPassbookPageSwitch = () => {
+        const ui = (window.app || window.__AI_COPILOT_APP__)?.ui;
+        if (!ui || ui.__deltaPbHooked || !ui.switchPage) return Boolean(ui);
+        ui.__deltaPbHooked = true;
+        const origSwitch = ui.switchPage.bind(ui);
+        ui.switchPage = function (page) {
+          origSwitch(page);
+          if (page === 'passbook' && ui.passbookSource === 'delta') {
+            refreshDeltaPassbookNow(true);
+          }
+        };
+        return true;
+      };
+      const pbHookTimer = setInterval(() => {
+        if (hookPassbookPageSwitch()) clearInterval(pbHookTimer);
+      }, 400);
 
       // 6. Signals View: Inject "Load to Delta" next to "Load into Desk"
       const enhanceSignalCards = () => {

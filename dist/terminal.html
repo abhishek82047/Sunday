@@ -101,12 +101,12 @@
     }
   }
   </script>
-  <script type="module" crossorigin src="/assets/terminal-C5GgcKYk.js"></script>
+  <script type="module" crossorigin src="/assets/terminal-Cn5BSEC6.js"></script>
   <link rel="modulepreload" crossorigin href="/assets/authManager-CCfLVrnX.js">
-  <link rel="modulepreload" crossorigin href="/assets/cursorGlow-B5wd0eLF.js">
+  <link rel="modulepreload" crossorigin href="/assets/cursorGlow-BQAvBvUF.js">
   <link rel="modulepreload" crossorigin href="/assets/supabaseConfig-Bzx0vNVH.js">
   <link rel="modulepreload" crossorigin href="/assets/sfx-BD73uRAY.js">
-  <link rel="stylesheet" crossorigin href="/assets/cursorGlow-BnIDJd3U.css">
+  <link rel="stylesheet" crossorigin href="/assets/cursorGlow-CfdyP_mY.css">
   <link rel="stylesheet" crossorigin href="/assets/terminal-BnI3_qdM.css">
   <link rel="stylesheet" crossorigin href="/assets/components-BwzQZAbq.css">
 </head>
@@ -1726,6 +1726,10 @@
                 <button type="button" id="pb_src_website_btn" style="padding:5px 12px; font-size:0.75rem; font-weight:700; border-radius:6px; border:none; cursor:pointer; background:rgba(16,185,129,0.22); color:#34d399;">Website</button>
                 <button type="button" id="pb_src_delta_btn" style="padding:5px 12px; font-size:0.75rem; font-weight:700; border-radius:6px; border:none; cursor:pointer; background:transparent; color:#94a3b8;">Delta India</button>
               </div>
+              <span id="delta_pb_wallet_pill" style="display:inline-flex; align-items:center; gap:6px; padding:5px 10px; border-radius:6px; font-size:0.74rem; font-weight:700; background:rgba(249,115,22,0.14); border:1px solid rgba(249,115,22,0.35); color:#fdba74;" hidden></span>
+              <button type="button" id="btn_delta_refresh_passbook" title="Refresh live Delta Exchange India statement" style="background: rgba(249, 115, 22, 0.14); border: 1px solid rgba(249, 115, 22, 0.35); color: #fb923c; padding: 6px 14px; border-radius: 6px; font-size: 0.75rem; font-weight: 600; cursor: pointer; display: flex; align-items: center; gap: 6px; transition: all 0.2s;">
+                <i class="ph-bold ph-arrows-clockwise"></i> <span>Refresh Delta</span>
+              </button>
               <button class="btn-sync-cloud-ledger" id="btn_sync_cloud_passbook" type="button" title="Sync with Supabase Cloud" style="background: rgba(14, 165, 233, 0.12); border: 1px solid rgba(14, 165, 233, 0.35); color: #38bdf8; padding: 6px 14px; border-radius: 6px; font-size: 0.75rem; font-weight: 600; cursor: pointer; display: flex; align-items: center; gap: 6px; transition: all 0.2s;">
                 <i class="ph-bold ph-cloud-arrow-up"></i> <span class="sync-cloud-btn-text">Sync to Cloud</span>
               </button>
@@ -1734,47 +1738,6 @@
               </button>
             </div>
           </div>
-
-          <section id="delta_passbook_container" aria-label="Delta India passbook" hidden>
-            <div class="passbook-monthly-card">
-              <div class="passbook-filter-bar">
-                <label class="passbook-select-group"><i class="ph ph-calendar"></i> Statement period
-                  <select class="cal-select" id="delta_pb_period"><option value="">Latest fills</option></select>
-                </label>
-                <button type="button" class="btn-secondary" id="delta_pb_refresh_btn"><i class="ph ph-arrows-clockwise"></i> Refresh</button>
-              </div>
-              <div class="passbook-audit-grid">
-                <div class="audit-stat-box"><span class="audit-lbl">Trade fills</span><b class="audit-val" data-stat="fills">—</b></div>
-                <div class="audit-stat-box"><span class="audit-lbl">Buy fills</span><b class="audit-val" data-stat="buys">—</b></div>
-                <div class="audit-stat-box"><span class="audit-lbl">Sell fills</span><b class="audit-val" data-stat="sells">—</b></div>
-                <div class="audit-stat-box"><span class="audit-lbl">Markets</span><b class="audit-val" data-stat="markets">—</b></div>
-              </div>
-            </div>
-            <div class="passbook-feed-heading"><span><i class="ph ph-list-dashes"></i> Transaction Ledger &amp; Receipts</span>
-              <span class="feed-count-tag" id="delta_pb_count"></span>
-            </div>
-            <div class="passbook-transactions-feed" id="delta_pb_feed"></div>
-            <p role="status" class="passbook-empty-state" id="delta_pb_status" hidden></p>
-            <template id="delta_pb_receipt">
-              <article class="passbook-txn-card">
-                <button class="passbook-txn-header" type="button" aria-expanded="false">
-                  <span class="txn-left-col"><span class="txn-meta-group">
-                    <span class="txn-asset-row"><b class="txn-asset-name"></b><span class="txn-direction-badge"></span></span>
-                    <span class="txn-timestamp"></span>
-                  </span></span>
-                  <span class="txn-right-col"><span class="txn-amount-group"><span class="txn-net-amount"></span>
-                    <span class="txn-post-balance">Fill price</span></span><i class="ph ph-caret-down txn-chevron"></i></span>
-                </button>
-                <div class="passbook-receipt-drawer" hidden><div class="receipt-title-row">Execution receipt</div>
-                  <div class="receipt-itemized-list">
-                    <div class="receipt-line"><span>Contracts</span><b data-field="size"></b></div>
-                    <div class="receipt-line"><span>Commission</span><b data-field="commission"></b></div>
-                    <div class="receipt-line"><span>Fill ID</span><b data-field="id"></b></div>
-                  </div>
-                </div>
-              </article>
-            </template>
-          </section>
 
           <!-- 365-Day GitHub-Style PnL Yearbook Card -->
           <div class="yearbook-heatmap-card" id="yearbook_heatmap_card">

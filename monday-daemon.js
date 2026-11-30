@@ -22,6 +22,7 @@ import { pathToFileURL } from 'node:url';
 import { positionTargets } from './js/adapters/deltaPositionTargets.js';
 import { readTarget, permitsVenue } from './js/engine/autoPilotTarget.js';
 import { DeltaEntries } from './js/adapters/deltaEntries.js';
+import { reconstructDeltaTrades } from './js/adapters/deltaLedger.js';
 
 // File-backed LocalStorage Polyfill for Node.js
 const storageFile = path.resolve('scratch/daemon_storage.json');
@@ -1446,6 +1447,7 @@ class MondayAutoPilotDaemon {
             if (!permitsVenue(latestRoute, 'delta')) continue;
 
             await this.deltaIndiaRequest('POST', '/v2/orders', acct.deltaApiKey, acct.deltaApiSecret, {
+              client_order_id: `rev_${symbol}_${bucket}`.slice(0, 32),
               product_symbol: symbol,
               size: Math.abs(Math.round(size)),
               side: long ? 'sell' : 'buy',
@@ -1695,9 +1697,49 @@ class MondayAutoPilotDaemon {
             }
 
             if (req.url === '/api/delta/history') {
-              const data = await this.deltaIndiaRequest('GET', '/v2/fills?page_size=50', apiKey, apiSecret);
+              const fills = [];
+              let cursor = '';
+              const seen = new Set();
+              for (let page = 0; page < 10; page++) {
+                const pageData = await this.deltaIndiaRequest(
+                  'GET',
+                  '/v2/fills?page_size=100' + (cursor ? '&after=' + encodeURIComponent(cursor) : ''),
+                  apiKey,
+                  apiSecret
+                );
+                const list = Array.isArray(pageData?.result) ? pageData.result : [];
+                fills.push(...list);
+                const nextCursor = pageData?.meta?.after;
+                if (!nextCursor || seen.has(nextCursor) || list.length === 0) break;
+                seen.add(nextCursor);
+                cursor = nextCursor;
+              }
+
+              const [balRes, posRes, ordRes, prodRes] = await Promise.allSettled([
+                this.deltaIndiaRequest('GET', '/v2/wallet/balances', apiKey, apiSecret),
+                this.deltaIndiaRequest('GET', '/v2/positions/margined', apiKey, apiSecret),
+                this.deltaIndiaRequest('GET', '/v2/orders/history?page_size=100', apiKey, apiSecret),
+                this.deltaIndiaRequest('GET', '/v2/products?contract_types=perpetual_futures&page_size=100', apiKey, apiSecret)
+              ]);
+
+              const balances = balRes.status === 'fulfilled' && Array.isArray(balRes.value?.result) ? balRes.value.result : [];
+              const positions = posRes.status === 'fulfilled' && Array.isArray(posRes.value?.result) ? posRes.value.result : [];
+              const orders = ordRes.status === 'fulfilled' && Array.isArray(ordRes.value?.result) ? ordRes.value.result : [];
+              const fetchedProducts = prodRes.status === 'fulfilled' && Array.isArray(prodRes.value?.result) ? prodRes.value.result : [];
+              const cachedProducts = this.deltaEntries?.products ? Array.from(this.deltaEntries.products.values()) : [];
+              const cachedAcctLev = this.cloudAccounts.get(user.id)?.settings?.leverage || settings?.default_leverage || 20;
+
+              const { trades, walletBalance } = reconstructDeltaTrades({
+                fills,
+                orders,
+                products: [...fetchedProducts, ...cachedProducts],
+                positions,
+                balances,
+                defaultLeverage: cachedAcctLev
+              });
+
               res.writeHead(200, { 'Content-Type': 'application/json' });
-              res.end(JSON.stringify({ success: true, fills: data.result || [] }));
+              res.end(JSON.stringify({ success: true, fills, trades, walletBalance }));
               return;
             }
 
