@@ -977,7 +977,7 @@ export class SignalEngine {
   pruneStaleSignals(isLiveFn = null) {
     this.checkTimeouts();
     const now = Date.now();
-    const maxOrphanActiveAgeMs = 4 * 60 * 60 * 1000;
+    const maxOrphanActiveAgeMs = 2 * 60 * 60 * 1000;
     let removed = 0;
 
     this.signals = this.signals.filter(s => {

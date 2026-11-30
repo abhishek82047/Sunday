@@ -421,8 +421,12 @@ export class App {
 
         // Audit Downtime Signals immediately to catch historical TP/SL hits from downtime
         if (this.signalEngine && this.cryptoAdapter) {
-          this.signalEngine.auditDowntimeSignals(this.cryptoAdapter).then(resolved => {
-            if (resolved && resolved.length > 0 && this.ui && typeof this.ui.renderSignalsPage === 'function') {
+          this.signalEngine.auditDowntimeSignals(this.cryptoAdapter).then(() => {
+            if (typeof this.signalEngine.pruneStaleSignals === 'function') {
+              const pruned = this.signalEngine.pruneStaleSignals((sig) => this.getSignalLiveVenues(sig));
+              if (pruned > 0) this.pruneExpiredCloudSignals().catch(() => { });
+            }
+            if (this.ui && typeof this.ui.renderSignalsPage === 'function' && this.ui.currentSaaSPage === 'signals') {
               this.ui.renderSignalsPage();
             }
           }).catch(e => console.warn('[App] Downtime signals audit warning:', e));
