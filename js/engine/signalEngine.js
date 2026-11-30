@@ -394,13 +394,16 @@ export class SignalEngine {
       }
     }
 
-    // 3. Cooldown Gate: Prevent rapid re-triggering on same asset (15-minute cooldown since last resolved/closed signal)
+    // 3. Cooldown Gate: Prevent rapid re-triggering on same asset
+    // 30-min cooldown after failed/expired/invalidated setups, 15-min after TP/reversal exits
     const recentClosed = this.signals.find(s => {
       if (s.asset !== asset) return false;
-      const isClosedStatus = s.status === 'SL_HIT' || s.status === 'TP_HIT' || s.status === 'INVALIDATED' || s.status === 'REVERSAL_EXIT';
-      if (!isClosedStatus) return false;
+      const isFailedOrExpired = s.status === 'SL_HIT' || s.status === 'INVALIDATED' || s.status === 'EXPIRED';
+      const isWinOrExit = s.status === 'TP_HIT' || s.status === 'REVERSAL_EXIT';
+      if (!isFailedOrExpired && !isWinOrExit) return false;
       const stamp = Number(s.resolvedAt || s.closedAt || s.issuedAt || 0);
-      return stamp > 0 && (Date.now() - stamp < 15 * 60 * 1000);
+      const cooldownMs = isFailedOrExpired ? (30 * 60 * 1000) : (15 * 60 * 1000);
+      return stamp > 0 && (Date.now() - stamp < cooldownMs);
     });
     if (recentClosed) {
       return null;
@@ -489,9 +492,18 @@ export class SignalEngine {
       return null;
     }
 
-    // Dynamic Validity Window: 45 minutes for 5M pullback, 90 mins for 1H HTF confirmation
-    const validityMinutes = strategyResult.htfTrend?.direction !== 'UNCLEAR' ? 45 : 30;
+    // Dynamic Validity Window: Use ATR-based window from strategy result, fallback to 45 min
+    const validityMinutes = strategyResult.dynamicValidityMinutes || (strategyResult.htfTrend?.direction !== 'UNCLEAR' ? 45 : 30);
     const now = Date.now();
+
+    // Build rationale from strategyResult.reasoning — always prefer real conditions
+    // Falls back to buildDescriptiveRationale only if reasoning is empty/generic
+    const rawReasoning = Array.isArray(strategyResult.reasoning) && strategyResult.reasoning.length > 0
+      ? strategyResult.reasoning.slice(0, 3)
+      : null;
+    const signalRationale = (rawReasoning && !isGenericRationale(rawReasoning))
+      ? rawReasoning
+      : ['1H HTF Directional Confluence', 'Institutional Liquidity Retracement', 'Strict 1:2 R:R Asymmetry'];
 
     const signal = {
       id: `SIG-${asset}-${now}`,
@@ -504,9 +516,8 @@ export class SignalEngine {
       riskReward: +minRR.toFixed(2),
       confluenceScore: strategyResult.confluenceScore || 80,
       confluenceGrade: strategyResult.confluenceGrade || 'GRADE A',
-      rationale: Array.isArray(strategyResult.reasoning) && strategyResult.reasoning.length > 0
-        ? strategyResult.reasoning.slice(0, 3)
-        : ['1H HTF Directional Confluence', 'Institutional Liquidity Retracement', 'Strict 1:2 R:R Asymmetry'],
+      rationale: signalRationale,
+      conditions: rawReasoning || [],   // ← save full conditions array for enrich repair
       currencySymbol,
       issuedAt: now,
       validityMinutes,

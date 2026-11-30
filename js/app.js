@@ -2452,11 +2452,13 @@ export class App {
           p => p.id === sig.tradeId || (p.asset === sig.asset && p.direction === sig.direction)
         );
         const posCond = pos?.conditions && !isGenericRationale(pos.conditions) ? pos.conditions.slice(0, 3) : null;
+        // Also check sig.conditions (saved since v10.0 signal creation fix)
+        const sigCond = sig.conditions && !isGenericRationale(sig.conditions) ? sig.conditions.slice(0, 3) : null;
         const sibling = (this.signalEngine.signals || []).find(
           s => s.id !== sig.id && s.asset === sig.asset && s.direction === sig.direction && !isGenericRationale(s.rationale)
         );
-        if (posCond || sibling?.rationale) {
-          sig.rationale = (posCond || sibling.rationale).slice(0, 3);
+        if (sigCond || posCond || sibling?.rationale) {
+          sig.rationale = (sigCond || posCond || sibling.rationale).slice(0, 3);
           changed = true;
           this.syncSignalToSupabase(sig).catch(() => { });
           continue;

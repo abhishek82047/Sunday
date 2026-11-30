@@ -122,9 +122,10 @@ export class StrategyEngine {
 
     // Check 3: SMT Divergence
     if (smtAnalysis.divergenceDetected) {
-      reasoning.push(`Bullish SMT Divergence detected: ${smtAnalysis.details}.`);
+      const smtLabel = htfTrend.direction === 'BULLISH' ? 'Bullish' : 'Bearish';
+      reasoning.push(`${smtLabel} SMT Divergence confirmed: ${smtAnalysis.details}.`);
     } else {
-      missingConditions.push(`Related asset (${relatedAssetName}) correlation is neutral; no SMT divergence clue yet.`);
+      missingConditions.push(`Related asset (${relatedAssetName}) correlation neutral; no SMT divergence detected yet.`);
     }
 
     // Check 4: Price Confirmation
@@ -159,19 +160,30 @@ export class StrategyEngine {
       reasoning.push(`Whale Volume Surge: ${volumeFlow.desc} validates order flow.`);
     }
 
-    // --- ALGORITHMIC CONFLUENCE SCORE (0 - 100%) ---
-    let confluenceScore = 0;
-    if (htfTrend.direction !== 'UNCLEAR') confluenceScore += 20;
-    if (ltfStructure.inPullbackZone) confluenceScore += 20;
-    if (ltfStructure.hasConfirmation) confluenceScore += 20;
-    if (levels.rrRatio >= minRR) confluenceScore += 15;
-    else if (levels.rrRatio >= Math.max(1.5, minRR - 0.5)) confluenceScore += 10;
-    if (rsiAligned) confluenceScore += 10;
-    if (volumeFlow.isInstitutional) confluenceScore += 10;
-    if (smtAnalysis.divergenceDetected) confluenceScore += 10;
-    
-    // Cap score at 100%
-    confluenceScore = Math.min(100, confluenceScore);
+    // --- ALGORITHMIC CONFLUENCE SCORE (normalized to 100%) ---
+    // Weights: HTF(20) + Zone(20) + Confirm(20) + RR(15) + RSI(10) + Volume(8) + SMT(7) = 100 max
+    let rawScore = 0;
+    if (htfTrend.direction !== 'UNCLEAR') rawScore += 20;
+    if (ltfStructure.inPullbackZone)       rawScore += 20;
+    if (ltfStructure.hasConfirmation)      rawScore += 20;
+    if (levels.rrRatio >= minRR)           rawScore += 15;
+    else if (levels.rrRatio >= Math.max(1.5, minRR - 0.5)) rawScore += 8;
+    if (rsiAligned)                        rawScore += 10;
+    if (volumeFlow.isInstitutional)        rawScore += 8;
+    if (smtAnalysis.divergenceDetected)    rawScore += 7;
+
+    // ➕ Bonus: RSI extreme reading adds conviction on the confirmation side
+    if (isBullish && rsi5M >= 50 && rsi5M <= 70)       rawScore += 3;
+    else if (!isBullish && rsi5M <= 50 && rsi5M >= 30)  rawScore += 3;
+
+    // ➕ Bonus: HTF trend confidence >= 6 (very strong multi-EMA alignment)
+    if ((htfTrend.confidence || 0) >= 6)  rawScore += 3;
+
+    // ⛔ Penalty: Low volume trap reduces score
+    if (volumeFlow.status === 'LOW_VOLUME_TRAP')  rawScore -= 5;
+
+    // Normalize: cap 0-100
+    const confluenceScore = Math.min(100, Math.max(0, rawScore));
 
     // Hyper-Sensitive Event Risk Shield Telemetry
     const isEventShieldTriggered = !!(externalTelemetry?.eventRisk?.isShieldTriggered);
@@ -202,6 +214,15 @@ export class StrategyEngine {
       state = 'WAIT';
     }
 
+    // --- DYNAMIC ATR VALIDITY WINDOW ---
+    // High volatility (ATR > 1.5% of price) → shorter validity (25 min)
+    // Low volatility (ATR < 0.5%) → longer validity (60 min)
+    // Default: 45 minutes
+    const atrPct = levels.atr > 0 ? (levels.atr / (currentPrice || 1)) * 100 : 0;
+    let dynamicValidityMinutes = 45;
+    if (atrPct > 1.5)      dynamicValidityMinutes = 25;
+    else if (atrPct < 0.5) dynamicValidityMinutes = 60;
+
     const result = {
       state,
       targetAsset,
@@ -222,6 +243,8 @@ export class StrategyEngine {
       reasoning,
       missingConditions,
       externalTelemetry,
+      atrPct: +atrPct.toFixed(3),
+      dynamicValidityMinutes,
       evaluatedAt: Date.now()
     };
 
@@ -314,10 +337,25 @@ export class StrategyEngine {
       const inPullbackZone = currentPrice <= zoneHigh && currentPrice >= (zoneLow - range * 0.05);
       const isInvalidated = currentPrice < (lowest - range * 0.05);
 
-      // Confirmation candle: last candle closed green above previous candle high or bullish wick
+      // Confirmation candle: Bullish engulfing OR hammer pin-bar OR displacement close above prev high
       const last = slice[slice.length - 1];
       const prev = slice[slice.length - 2];
-      const hasConfirmation = last && prev && (last.close > last.open) && (last.close > prev.close || (last.high - last.close) < (last.close - last.low));
+      const prev2 = slice[slice.length - 3];
+      let hasConfirmation = false;
+      if (last && prev) {
+        const lastBody = Math.abs(last.close - last.open);
+        const lastRange = last.high - last.low;
+        const prevBody = Math.abs(prev.close - prev.open);
+        // 1. Classic bullish engulfing: green candle body covers prior red body
+        const isBullishEngulf = last.close > last.open && last.open <= prev.close && last.close >= prev.open && lastBody >= prevBody * 0.8;
+        // 2. Hammer / pin-bar: lower wick >= 2x body, small upper wick
+        const lowerWick = last.open > last.close ? last.close - last.low : last.open - last.low;
+        const upperWick = last.high - Math.max(last.open, last.close);
+        const isHammer = lowerWick >= lastBody * 2 && upperWick <= lastBody * 0.5 && lastRange > 0;
+        // 3. Displacement: close above prior candle high with momentum
+        const isDisplacement = last.close > last.open && last.close > prev.high;
+        hasConfirmation = isBullishEngulf || isHammer || isDisplacement;
+      }
 
       return {
         zoneName: 'Discount Liquidity / Order Block Zone',
@@ -337,7 +375,21 @@ export class StrategyEngine {
 
       const last = slice[slice.length - 1];
       const prev = slice[slice.length - 2];
-      const hasConfirmation = last && prev && (last.close < last.open) && (last.close < prev.close || (last.close - last.low) < (last.high - last.close));
+      let hasConfirmation = false;
+      if (last && prev) {
+        const lastBody = Math.abs(last.close - last.open);
+        const lastRange = last.high - last.low;
+        const prevBody = Math.abs(prev.close - prev.open);
+        // 1. Bearish engulfing: red candle body covers prior green body
+        const isBearishEngulf = last.close < last.open && last.open >= prev.close && last.close <= prev.open && lastBody >= prevBody * 0.8;
+        // 2. Shooting star / inverted hammer: upper wick >= 2x body, small lower wick
+        const upperWick = last.high - Math.min(last.open, last.close);
+        const lowerWick = Math.min(last.open, last.close) - last.low;
+        const isShootingStar = upperWick >= lastBody * 2 && lowerWick <= lastBody * 0.5 && lastRange > 0;
+        // 3. Displacement down: close below prior candle low with momentum
+        const isDisplacement = last.close < last.open && last.close < prev.low;
+        hasConfirmation = isBearishEngulf || isShootingStar || isDisplacement;
+      }
 
       return {
         zoneName: 'Premium Supply / FVG Rejection Zone',
@@ -356,41 +408,86 @@ export class StrategyEngine {
       return { divergenceDetected: false, details: 'Related asset feed waiting' };
     }
 
-    const tSlice = targetCandles.slice(-6);
-    const rSlice = relatedCandles.slice(-6);
-
-    const tLows = tSlice.map(c => c.low);
-    const rLows = rSlice.map(c => c.low);
+    // Use last 10 candles for genuine swing comparison (wider look-back = less noise)
+    const lookback = 10;
+    const tSlice = targetCandles.slice(-lookback);
+    const rSlice = relatedCandles.slice(-Math.min(lookback, relatedCandles.length));
 
     if (trendDirection === 'BULLISH') {
-      // Target made lower low, but ETH made higher low (Bullish SMT)
-      const targetLowerLow = tLows[tLows.length - 1] <= Math.min(...tLows.slice(0, -1));
-      const relatedHigherLow = rLows[rLows.length - 1] > Math.min(...rLows.slice(0, -1));
+      // Bullish SMT: Target swept a fresh lower low, but Related asset held ABOVE its own prior swing low
+      // → Smart Money absorbed the target's sell-side sweep without letting related asset break down
 
-      if (targetLowerLow && relatedHigherLow) {
+      // Find target's two most recent significant swing lows
+      const tLows = tSlice.map(c => Number(c.low) || 0);
+      const rLows = rSlice.map(c => Number(c.low) || 0);
+
+      const tCurrentLow = Math.min(...tLows.slice(-3));      // last 3 candles target low
+      const tPriorLow   = Math.min(...tLows.slice(0, -3));   // earlier target lows
+
+      const rCurrentLow = Math.min(...rLows.slice(-3));      // last 3 candles related low
+      const rPriorLow   = Math.min(...rLows.slice(0, -3));   // earlier related lows
+
+      // SMT condition: target made lower low; related asset did NOT make lower low (held its level)
+      const targetSweptLower  = tCurrentLow < tPriorLow * 0.9995;  // at least 0.05% lower
+      const relatedHeldAbove  = rCurrentLow >= rPriorLow * 0.9985; // related stayed within 0.15% of prior low
+
+      if (targetSweptLower && relatedHeldAbove) {
+        const pctDivergence = (((tPriorLow - tCurrentLow) / tPriorLow) * 100).toFixed(2);
         return {
           divergenceDetected: true,
-          details: 'Target swept lower low while ETH maintained a higher swing low (Smart Money Accumulation)'
+          strength: 'STRONG',
+          details: `Target swept ${pctDivergence}% lower low while related asset maintained swing support (Smart Money Accumulation)`
         };
       }
-    } else {
-      // Bearish SMT
-      const tHighs = tSlice.map(c => c.high);
-      const rHighs = rSlice.map(c => c.high);
-      const targetHigherHigh = tHighs[tHighs.length - 1] >= Math.max(...tHighs.slice(0, -1));
-      const relatedLowerHigh = rHighs[rHighs.length - 1] < Math.max(...rHighs.slice(0, -1));
 
-      if (targetHigherHigh && relatedLowerHigh) {
+      // Weaker SMT: target lower low + related asset flat / minor dip (within 0.5%)
+      if (targetSweptLower && rCurrentLow >= rPriorLow * 0.995) {
         return {
           divergenceDetected: true,
-          details: 'Target swept higher high while ETH formed lower high (Smart Money Distribution)'
+          strength: 'MODERATE',
+          details: `Target swept lower low while related asset held near prior swing low (Institutional Absorption Signal)`
+        };
+      }
+
+    } else {
+      // Bearish SMT: Target pushed a fresh higher high, but Related asset could NOT match it
+      // → Smart Money distributing into target while related fails to confirm strength
+
+      const tHighs = tSlice.map(c => Number(c.high) || 0);
+      const rHighs = rSlice.map(c => Number(c.high) || 0);
+
+      const tCurrentHigh = Math.max(...tHighs.slice(-3));
+      const tPriorHigh   = Math.max(...tHighs.slice(0, -3));
+
+      const rCurrentHigh = Math.max(...rHighs.slice(-3));
+      const rPriorHigh   = Math.max(...rHighs.slice(0, -3));
+
+      // SMT condition: target made higher high; related asset formed lower/equal high
+      const targetSweptHigher  = tCurrentHigh > tPriorHigh * 1.0005; // at least 0.05% higher
+      const relatedFailedHigher = rCurrentHigh <= rPriorHigh * 1.0015; // related stayed within 0.15% of prior high
+
+      if (targetSweptHigher && relatedFailedHigher) {
+        const pctDivergence = (((tCurrentHigh - tPriorHigh) / tPriorHigh) * 100).toFixed(2);
+        return {
+          divergenceDetected: true,
+          strength: 'STRONG',
+          details: `Target swept ${pctDivergence}% higher high while related asset formed lower high (Smart Money Distribution)`
+        };
+      }
+
+      if (targetSweptHigher && rCurrentHigh <= rPriorHigh * 1.005) {
+        return {
+          divergenceDetected: true,
+          strength: 'MODERATE',
+          details: `Target swept higher high while related asset failed to confirm (Institutional Distribution Signal)`
         };
       }
     }
 
     return {
       divergenceDetected: false,
-      details: 'Correlated price movements, no divergence identified'
+      strength: 'NONE',
+      details: 'Correlated price movements; no SMT divergence detected'
     };
   }
 

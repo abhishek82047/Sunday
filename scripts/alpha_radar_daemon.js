@@ -6,6 +6,7 @@
  */
 
 import { StrategyEngine } from '../js/engine/strategyEngine.js';
+import { buildDescriptiveRationale, isGenericRationale } from '../js/engine/signalEngine.js';
 
 const SUPABASE_URL = process.env.SUPABASE_URL || 'https://hcvctibbjytxsuccopph.supabase.co';
 const SUPABASE_KEY = process.env.SUPABASE_KEY || 'sb_publishable_KX4pLYap1XH7n8V4YRKviw_eCpenQ1e';
@@ -211,13 +212,26 @@ async function runDaemon() {
         // Physical sanity check
         if (entryPrice > 0 && stopLossPrice > 0 && takeProfitPrice > 0 && entryPrice !== stopLossPrice && entryPrice !== takeProfitPrice) {
           const sigId = `SIG-${asset}-${now}`;
-          const validityMinutes = 45;
+          const validityMinutes = evalResult.dynamicValidityMinutes || 45;
+          const rawReasons = Array.isArray(evalResult.reasoning) && evalResult.reasoning.length > 0
+            ? evalResult.reasoning.slice(0, 3)
+            : null;
+          const rationale = (rawReasons && !isGenericRationale(rawReasons))
+            ? rawReasons
+            : buildDescriptiveRationale({
+                asset,
+                direction: evalResult.direction || 'LONG',
+                entry: entryPrice,
+                stopLoss: stopLossPrice,
+                target: takeProfitPrice,
+                rrRatio: rr,
+                currencySymbol: '$'
+              });
           const meta = {
             confluenceScore: evalResult.confluenceScore || 80,
             confluenceGrade: evalResult.confluenceGrade || 'GRADE A',
-            rationale: Array.isArray(evalResult.reasoning) && evalResult.reasoning.length > 0
-              ? evalResult.reasoning.slice(0, 3)
-              : ['1H HTF Directional Confluence', 'Institutional Order Flow Retracement', 'Strict 1:2 R:R Asymmetry'],
+            rationale,
+            conditions: rawReasons || rationale,
             currencySymbol: '$',
             validityMinutes,
             issuedAt: now,
