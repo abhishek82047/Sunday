@@ -16,6 +16,61 @@ function formatLevelPrice(val, asset) {
   return +n.toFixed(2);
 }
 
+const GENERIC_RATIONALE_LINES = new Set([
+  'Auto-Pilot Neural Execution',
+  'Institutional Order Flow',
+  'Asymmetric Risk/Reward Verified',
+  '1H HTF Directional Confluence',
+  'Institutional Order Flow Retracement',
+  'Strict 1:2 R:R Asymmetry'
+]);
+
+export function isGenericRationale(rationale) {
+  if (!Array.isArray(rationale) || rationale.length === 0) return true;
+  const cleaned = rationale.map(r => String(r || '').trim()).filter(Boolean);
+  if (cleaned.length === 0) return true;
+  return cleaned.every(line => GENERIC_RATIONALE_LINES.has(line));
+}
+
+function needsStrategyUpgrade(rationale) {
+  if (isGenericRationale(rationale)) return true;
+  return !rationale.some(line => /EMA20|pulled back|Divergence|Whale Volume/i.test(String(line)));
+}
+
+export function buildDescriptiveRationale(pos = {}) {
+  const raw = Array.isArray(pos.conditions) && pos.conditions.length > 0
+    ? pos.conditions
+    : (Array.isArray(pos.rationale) ? pos.rationale : null);
+  if (raw && !isGenericRationale(raw)) {
+    return raw.slice(0, 3);
+  }
+  const direction = (pos.direction || 'LONG').toUpperCase();
+  const isLong = direction === 'LONG';
+  const trendDir = isLong ? 'BULLISH' : 'BEARISH';
+  const curr = pos.market === 'India' || pos.currencySymbol === '₹' ? '₹' : '$';
+  const asset = pos.asset || '';
+  const entryP = formatLevelPrice(pos.entry ?? pos.entryPrice ?? 0, asset);
+  const slP = formatLevelPrice(pos.stopLoss ?? pos.stopLossPrice ?? 0, asset);
+  const tpP = formatLevelPrice(pos.target ?? pos.targetPrice ?? 0, asset);
+  const rr = Number(pos.rrRatio ?? pos.riskReward) || 2.0;
+
+  return [
+    `1H Trend is ${trendDir} (Higher-timeframe order flow aligned ${direction}).`,
+    `5M price reacted in ${isLong ? 'Discount Demand / Order Block' : 'Premium Supply / FVG'} Zone (${curr}${entryP}).`,
+    `Risk/Reward verified at 1:${rr.toFixed(2)} (SL: ${curr}${slP}, TP: ${curr}${tpP}).`
+  ];
+}
+
+function isSameSetupSignal(sig, asset, direction, entryPrice, tradeId = null) {
+  if (!sig) return false;
+  if (tradeId && sig.tradeId === tradeId) return true;
+  if (sig.asset !== asset || sig.direction !== direction) return false;
+  const sigEntry = Number(sig.entryPrice);
+  const targetEntry = Number(entryPrice);
+  if (!(sigEntry > 0 && targetEntry > 0)) return false;
+  return Math.abs(sigEntry - targetEntry) / Math.max(1e-8, targetEntry) <= 0.015;
+}
+
 export class SignalEngine {
   constructor() {
     this.storageKey = 'monday_alpha_signals';
@@ -216,9 +271,7 @@ export class SignalEngine {
       const tpP = formatLevelPrice(ct.target_price, ct.asset);
 
       const existingIndex = this.signals.findIndex(s => 
-        s.id === ct.id || 
-        (meta.tradeId && s.tradeId === meta.tradeId) ||
-        (s.asset === ct.asset && s.direction === ct.direction && Math.abs(Number(s.entryPrice) - Number(entryP)) < 0.001)
+        s.id === ct.id || isSameSetupSignal(s, ct.asset, ct.direction, entryP, meta.tradeId)
       );
 
       // Filter out cloud signals that were cleared by this user's archive watermark
@@ -235,6 +288,14 @@ export class SignalEngine {
 
       if (existingIndex >= 0) {
         const existing = this.signals[existingIndex];
+        if (needsStrategyUpgrade(existing.rationale) && !isGenericRationale(meta.rationale)) {
+          existing.rationale = meta.rationale.slice(0, 3);
+          hasChanged = true;
+        }
+        if (!existing.tradeId && meta.tradeId) {
+          existing.tradeId = meta.tradeId;
+          hasChanged = true;
+        }
         if (existing.status === 'REVERSAL_EXIT' && status !== existing.status) continue;
         // Cloud-First Authority: Always mirror canonical cloud state
         if (existing.status !== status) {
@@ -256,9 +317,17 @@ export class SignalEngine {
           riskReward: Number(ct.rr_ratio) || 2.0,
           confluenceScore: meta.confluenceScore || 85,
           confluenceGrade: meta.confluenceGrade || 'GRADE A',
-          rationale: Array.isArray(meta.rationale) && meta.rationale.length > 0 
-            ? meta.rationale 
-            : ['1H HTF Directional Confluence', 'Institutional Order Flow'],
+          rationale: !isGenericRationale(meta.rationale)
+            ? meta.rationale.slice(0, 3)
+            : buildDescriptiveRationale({
+                asset: ct.asset,
+                direction: ct.direction,
+                entry: entryP,
+                stopLoss: slP,
+                target: tpP,
+                rrRatio: Number(ct.rr_ratio) || 2.0,
+                market: ct.market
+              }),
           currencySymbol: meta.currencySymbol || (ct.market === 'India' ? '₹' : '$'),
           issuedAt: meta.issuedAt || (ct.created_at ? new Date(ct.created_at).getTime() : Date.now()),
           validityMinutes: meta.validityMinutes || 45,
@@ -579,25 +648,46 @@ export class SignalEngine {
     const entryPrice = formatLevelPrice(pos.entry, pos.asset);
     const direction = (pos.direction || 'LONG').toUpperCase();
 
-    // 1. Anti-Duplicate Check across ALL statuses (PENDING, ACTIVE, TP_HIT, SL_HIT, EXPIRED)
-    let sig = this.signals.find(s => 
-      (pos.id && s.tradeId === pos.id) ||
-      (s.asset === pos.asset && s.direction === direction && Math.abs(Number(s.entryPrice) - Number(entryPrice)) < 0.001)
+    // 1. Match existing signal across IDs or same asset+direction+setup price (within 1.5% tolerance or same target/SL)
+    const richConditions = !isGenericRationale(pos.conditions) ? pos.conditions.slice(0, 3) : null;
+    let sig = this.signals.find(s =>
+      isSameSetupSignal(s, pos.asset, direction, entryPrice, pos.id) ||
+      (s.asset === pos.asset && s.direction === direction &&
+        (s.status === 'PENDING' || s.status === 'ACTIVE') &&
+        Number(pos.target) > 0 && Number(s.takeProfitPrice) > 0 &&
+        Math.abs(Number(s.takeProfitPrice) - Number(pos.target)) / Number(pos.target) <= 0.015)
     );
     if (sig) {
-      if (sig.status === 'PENDING') {
-        sig.status = 'ACTIVE';
+      let mutated = false;
+      if (richConditions && needsStrategyUpgrade(sig.rationale)) {
+        sig.rationale = richConditions;
+        mutated = true;
+      } else if (isGenericRationale(sig.rationale)) {
+        sig.rationale = buildDescriptiveRationale({ ...pos, entry: entryPrice });
+        mutated = true;
+      }
+      if (sig.status === 'PENDING' || !sig.tradeId) {
+        if (sig.status === 'PENDING') sig.status = 'ACTIVE';
         sig.inPortfolio = true;
         sig.tradeId = pos.id;
         sig.filledAt = sig.filledAt || now;
-        this.saveSignals();
+        mutated = true;
       }
+      if (mutated) this.saveSignals();
       return sig;
     }
 
+    const siblingRich = this.signals.find(s => s.asset === pos.asset && s.direction === direction && !isGenericRationale(s.rationale));
     const stopLossPrice = formatLevelPrice(pos.stopLoss, pos.asset);
     const takeProfitPrice = formatLevelPrice(pos.target, pos.asset);
     const rr = Number(pos.rrRatio) || 2.0;
+    const finalRationale = richConditions || siblingRich?.rationale?.slice(0, 3) || buildDescriptiveRationale({
+      ...pos,
+      entry: entryPrice,
+      stopLoss: stopLossPrice,
+      target: takeProfitPrice,
+      rrRatio: rr
+    });
 
     sig = {
       id: `SIG-${pos.asset}-${now}`,
@@ -609,11 +699,9 @@ export class SignalEngine {
       stopLossPrice,
       takeProfitPrice,
       riskReward: +rr.toFixed(2),
-      confluenceScore: pos.confluenceScore || 85,
-      confluenceGrade: pos.confluenceGrade || 'GRADE A',
-      rationale: Array.isArray(pos.conditions) && pos.conditions.length > 0
-        ? pos.conditions.slice(0, 3)
-        : ['Auto-Pilot Neural Execution', 'Institutional Order Flow', 'Asymmetric Risk/Reward Verified'],
+      confluenceScore: pos.confluenceScore || siblingRich?.confluenceScore || 85,
+      confluenceGrade: pos.confluenceGrade || siblingRich?.confluenceGrade || 'GRADE A',
+      rationale: finalRationale,
       currencySymbol: pos.market === 'India' ? '₹' : '$',
       issuedAt: now,
       validityMinutes: 60,

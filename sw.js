@@ -4,7 +4,7 @@
  * Ensures zero stale cache on fresh opens while preserving ultra-fast offline fallback.
  */
 
-const CACHE_NAME = 'monday-speed-v9.7';
+const CACHE_NAME = 'monday-speed-v9.8';
 
 const PRECACHE_ASSETS = [
   './',

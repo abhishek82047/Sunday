@@ -1249,7 +1249,9 @@ class MondayAutoPilotDaemon {
                     conditions: reasoning,
                     historicalContext: 'Supportive (24/7 Cloud Daemon)',
                     eventRisk: 'Low (Shield Verified)',
-                    aiReasoning: `24/7 Cloud Execution (${confluenceGrade} ${confluenceScore}%). Entry: $${fillPrice}, SL: $${sl}, TP: $${tp}, Margin: $${s.marginUSD} @ ${s.leverage}x.`
+                    aiReasoning: `24/7 Cloud Execution (${confluenceGrade} ${confluenceScore}%). Entry: $${fillPrice}, SL: $${sl}, TP: $${tp}, Margin: $${s.marginUSD} @ ${s.leverage}x.`,
+                    confluenceScore,
+                    confluenceGrade
                   });
                   if (trade) {
                     executedAny = true;
@@ -1276,24 +1278,24 @@ class MondayAutoPilotDaemon {
     try {
       const targetUserId = explicitUserId || this.paperTrader.userId || 'guest_autopilot';
       const useServiceRole = targetUserId !== 'guest_autopilot' || Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY);
+      const baseMeta = {
+        leverage: trade.leverage || 20,
+        marginUSD: trade.marginUSD || trade.riskUSD,
+        openedAt: trade.openedAt || Date.now(),
+        feesUSD: trade.feesUSD || 0,
+        grossPnLUSD: trade.grossPnLUSD || 0,
+        conditions: Array.isArray(trade.conditions) && trade.conditions.length > 0 ? trade.conditions.slice(0, 3) : null,
+        confluenceScore: trade.confluenceScore || null,
+        confluenceGrade: trade.confluenceGrade || null
+      };
       const strategyMeta = trade.exitReason === 'REVERSAL_EXIT'
         ? JSON.stringify({
+            ...baseMeta,
             exitReason: trade.exitReason,
             reversal: trade.reversal,
-            openedAt: trade.openedAt,
-            closedAt: trade.closedAt,
-            feesUSD: trade.feesUSD,
-            grossPnLUSD: trade.grossPnLUSD,
-            leverage: trade.leverage,
-            marginUSD: trade.marginUSD
+            closedAt: trade.closedAt
           })
-        : JSON.stringify({
-            leverage: trade.leverage || 20,
-            marginUSD: trade.marginUSD || trade.riskUSD,
-            openedAt: trade.openedAt || Date.now(),
-            feesUSD: trade.feesUSD || 0,
-            grossPnLUSD: trade.grossPnLUSD || 0
-          });
+        : JSON.stringify(baseMeta);
 
       const payload = {
         id: trade.id,

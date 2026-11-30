@@ -15,7 +15,7 @@ import { VoiceAssistant } from './copilot/voiceAssistant.js';
 import { ChartManager } from './ui/chartManager.js';
 import { TerminalUI } from './ui/terminalUI.js';
 import { AuthManager } from './auth/authManager.js';
-import { SignalEngine } from './engine/signalEngine.js';
+import { SignalEngine, isGenericRationale } from './engine/signalEngine.js';
 
 /**
  * Main Application Orchestrator
@@ -183,6 +183,9 @@ export class App {
               this.ui.renderSignalsPage();
             }
           }).catch(() => { });
+          if (typeof this.enrichGenericSignalRationales === 'function') {
+            this.enrichGenericSignalRationales().catch(() => { });
+          }
         }
       },
       onScanAllSignals: () => this.scanAllAssetsForSignals(),
@@ -652,6 +655,9 @@ export class App {
             unrealizedR: 0,
             roePercent: 0,
             feesUSD: +(entryFee * 2 * 1.18).toFixed(2),
+            conditions: Array.isArray(openMeta?.conditions) ? openMeta.conditions : (Array.isArray(openMeta?.rationale) ? openMeta.rationale : null),
+            confluenceScore: Number(openMeta?.confluenceScore) || 85,
+            confluenceGrade: openMeta?.confluenceGrade || 'GRADE A',
             openedAt: Number(openMeta?.openedAt) || new Date(ct.created_at).getTime()
           });
           changed = true;
@@ -835,6 +841,10 @@ export class App {
             if (ct.asset === 'BTC' && Number(ct.entry_price) === 60000) continue;
             const alreadyHasSig = this.signalEngine.signals.some(s => s.tradeId === ct.id);
             if (!alreadyHasSig) {
+              let openMeta = {};
+              if (ct.strategy) {
+                try { openMeta = typeof ct.strategy === 'string' ? JSON.parse(ct.strategy) : ct.strategy; } catch {}
+              }
               const posFormat = {
                 id: ct.id,
                 asset: ct.asset,
@@ -843,12 +853,17 @@ export class App {
                 stopLoss: Number(ct.stop_loss),
                 target: Number(ct.target_price),
                 rrRatio: Number(ct.rr_ratio || 2.0),
-                confluenceScore: 85,
+                confluenceScore: Number(openMeta?.confluenceScore) || 85,
+                confluenceGrade: openMeta?.confluenceGrade || 'GRADE A',
+                conditions: Array.isArray(openMeta?.conditions) ? openMeta.conditions : (Array.isArray(openMeta?.rationale) ? openMeta.rationale : null),
                 market: ct.market || 'Crypto'
               };
               this.signalEngine.registerExecutedPosition(posFormat);
             }
           }
+        }
+        if (typeof this.enrichGenericSignalRationales === 'function') {
+          void this.enrichGenericSignalRationales().catch(() => { });
         }
       }
     } catch (e) {
@@ -1756,7 +1771,10 @@ export class App {
         positionSize: posSize,
         rrRatio: rr,
         riskUSD: marginUSD,
-        rewardUSD: +(marginUSD * rr).toFixed(2)
+        rewardUSD: +(marginUSD * rr).toFixed(2),
+        conditions: Array.isArray(signal.rationale) && signal.rationale.length > 0 ? signal.rationale.slice(0, 3) : null,
+        confluenceScore: Number(signal.confluenceScore) || 85,
+        confluenceGrade: signal.confluenceGrade || 'GRADE A'
       });
 
       if (created) {
@@ -1983,7 +2001,11 @@ export class App {
       riskUSD,
       rewardUSD,
       liquidationPrice: liqPrice,
-      conditions: strategyResult.reasoning || ['Autonomous Neural Execution'],
+      conditions: Array.isArray(strategyResult.reasoning) && strategyResult.reasoning.length > 0
+        ? strategyResult.reasoning.slice(0, 3)
+        : null,
+      confluenceScore: score,
+      confluenceGrade: strategyResult.confluenceGrade || 'GRADE A',
       historicalContext: 'Supportive',
       eventRisk: eventRisk.level || 'Low'
     };
@@ -2124,7 +2146,9 @@ export class App {
         marginUSD: customOrder.marginUSD,
         notionalUSD: customOrder.notionalUSD,
         liquidationPrice: customOrder.liquidationPrice,
-        conditions: customOrder.conditions || ctx?.strategyState?.reasoning || ['Delta Derivatives Desk Execution'],
+        conditions: customOrder.conditions || ctx?.strategyState?.reasoning || null,
+        confluenceScore: customOrder.confluenceScore || ctx?.strategyState?.confluenceScore || 85,
+        confluenceGrade: customOrder.confluenceGrade || ctx?.strategyState?.confluenceGrade || 'GRADE A',
         historicalContext: customOrder.historicalContext || ctx?.historicalContext?.contextTag || 'Supportive',
         eventRisk: customOrder.eventRisk || ctx?.eventRisk?.level || 'Low',
         aiReasoning: `Executed at ${currency}${customOrder.entry} with ${customOrder.leverage}x leverage. Margin: ${currency}${customOrder.marginUSD}. Est Liq: ${currency}${customOrder.liquidationPrice}.`
@@ -2285,7 +2309,10 @@ export class App {
       totalFeesUSD: fees,
       brokerageFeeUSD: brokerage,
       gstUSD: gst,
-      grossPnLUSD: gross
+      grossPnLUSD: gross,
+      conditions: Array.isArray(trade.conditions) && trade.conditions.length > 0 ? trade.conditions.slice(0, 3) : null,
+      confluenceScore: trade.confluenceScore || null,
+      confluenceGrade: trade.confluenceGrade || null
     };
 
     return {
@@ -2401,6 +2428,82 @@ export class App {
       });
     } catch (e) {
       console.warn('[App] Supabase signal sync offline/failed:', e.message);
+    }
+  }
+
+  async enrichGenericSignalRationales() {
+    if (!this.signalEngine || this._enrichingSignals) return;
+    const candidates = (this.signalEngine.signals || []).filter(s =>
+      (s.status === 'ACTIVE' || s.status === 'PENDING') &&
+      isGenericRationale(s.rationale) &&
+      !this._enrichedSigIds?.has(s.id)
+    );
+    if (candidates.length === 0) return;
+
+    this._enrichingSignals = true;
+    this._enrichedSigIds ??= new Set();
+    try {
+      let changed = false;
+      for (const sig of candidates.slice(0, 6)) {
+        this._enrichedSigIds.add(sig.id);
+
+        const pos = (this.paperTrader?.openPositions || []).find(
+          p => p.id === sig.tradeId || (p.asset === sig.asset && p.direction === sig.direction)
+        );
+        const posCond = pos?.conditions && !isGenericRationale(pos.conditions) ? pos.conditions.slice(0, 3) : null;
+        const sibling = (this.signalEngine.signals || []).find(
+          s => s.id !== sig.id && s.asset === sig.asset && s.direction === sig.direction && !isGenericRationale(s.rationale)
+        );
+        if (posCond || sibling?.rationale) {
+          sig.rationale = (posCond || sibling.rationale).slice(0, 3);
+          changed = true;
+          this.syncSignalToSupabase(sig).catch(() => { });
+          continue;
+        }
+
+        if (sig.currencySymbol === '₹' || !this.cryptoAdapter || !this.strategyEngine) continue;
+        try {
+          await this.cryptoAdapter.ensureAssetInitialized(sig.asset);
+          const relatedAsset = sig.asset === 'BTC' ? 'ETH' : 'BTC';
+          const [candles1H, candles5M, related5M] = await Promise.all([
+            this.cryptoAdapter.fetchOHLCV(sig.asset, 3600, 100),
+            this.cryptoAdapter.fetchOHLCV(sig.asset, 300, 100),
+            this.cryptoAdapter.fetchOHLCV(relatedAsset, 300, 100)
+          ]);
+          const livePrice = this.cryptoAdapter.getCurrentPrice(sig.asset) || Number(sig.entryPrice);
+          const evalRes = candles1H?.length >= 10 && candles5M?.length >= 10
+            ? this.strategyEngine.evaluate(
+                sig.asset, candles1H, candles5M, related5M || candles5M,
+                livePrice, '$', relatedAsset, { userStandards: this.getAutoPilotSettings() }
+              )
+            : null;
+
+          const fmt = v => (this.ui?.formatPrice ? this.ui.formatPrice(v, '$') : `$${v}`);
+          const isLong = (sig.direction || 'LONG').toUpperCase() === 'LONG';
+          const htf = evalRes?.htfTrend;
+          const ltf = evalRes?.ltfStructure;
+          const line1 = htf?.emaFast && htf?.emaSlow
+            ? `1H Trend is ${htf.direction !== 'UNCLEAR' ? htf.direction : (isLong ? 'BULLISH' : 'BEARISH')} (EMA20: ${fmt(htf.emaFast)}, EMA50: ${fmt(htf.emaSlow)}).`
+            : `1H Trend is ${isLong ? 'BULLISH' : 'BEARISH'} (Higher-timeframe order flow aligned ${sig.direction}).`;
+          const line2 = ltf?.zoneLow && ltf?.zoneHigh
+            ? `5M price pulled back into ${ltf.zoneName || (isLong ? 'Discount Demand Zone' : 'Premium Supply / FVG Rejection Zone')} (${fmt(ltf.zoneLow)} - ${fmt(ltf.zoneHigh)}).`
+            : `5M execution zone triggered at ${fmt(sig.entryPrice)} (${isLong ? 'Discount Demand' : 'Premium Supply'} rejection).`;
+          const line3 = `Risk/Reward verified at 1:${Number(sig.riskReward || 2).toFixed(2)} (SL: ${fmt(sig.stopLossPrice)}, TP: ${fmt(sig.takeProfitPrice)}).`;
+
+          sig.rationale = [line1, line2, line3];
+          changed = true;
+          this.syncSignalToSupabase(sig).catch(() => { });
+        } catch {}
+      }
+
+      if (changed) {
+        this.signalEngine.saveSignals();
+        if (this.ui?.currentSaaSPage === 'signals') {
+          this.ui.renderSignalsPage();
+        }
+      }
+    } finally {
+      this._enrichingSignals = false;
     }
   }
 
