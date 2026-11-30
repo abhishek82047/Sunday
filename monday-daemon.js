@@ -1167,6 +1167,7 @@ class MondayAutoPilotDaemon {
           let deltaAccepted = false;
           let deltaAlreadyHas = false;
           let deltaSkipReason = '';
+          let deltaFill = null;
           const deltaAttempted = permitsVenue(route, 'delta') && acct.deltaApiKey && acct.deltaApiSecret;
 
           // 1. Live Delta Exchange India 24/7 Cloud Execution
@@ -1198,6 +1199,12 @@ class MondayAutoPilotDaemon {
               if (result?.order?.id) {
                 executedAny = true;
                 deltaAccepted = true;
+                deltaFill = {
+                  price: Number(result.executedPrice) || 0,
+                  size: Number(result.executedSize) || 0,
+                  notional: Number(result.executedNotional) || 0,
+                  margin: Number(result.executedMargin) || 0
+                };
                 this.cloudStatus.lastCloudExecutionAt = new Date().toISOString();
                 this.cloudStatus.lastDeltaSkipReason = null;
                 this.log(`⚡ [24/7 CLOUD DELTA] ${acct.userId.slice(0, 8)} ${asset} ${dir} @ $${livePrice} | Margin: $${s.marginUSD} @ ${s.leverage}x | Order: ${result.order.id}`, 'SUCCESS');
@@ -1227,14 +1234,20 @@ class MondayAutoPilotDaemon {
                 await this.reconcileAccountPositions(acct);
               }
               if (trader.openPositions.length < s.maxTrades && !trader.openPositions.some(p => p.asset === asset)) {
-                const fillPrice = fromSignal ? rawEntry : livePrice;
+                const useDeltaFill = route === 'both' && deltaFill && deltaFill.price > 0 && deltaFill.size > 0;
+                const fillPrice = useDeltaFill ? deltaFill.price : (fromSignal ? rawEntry : livePrice);
                 const stopLossDistance = Math.abs(fillPrice - sl);
                 if (stopLossDistance > 0) {
-                  const notional = +(s.marginUSD * s.leverage).toFixed(2);
+                  const notional = useDeltaFill && deltaFill.notional > 0
+                    ? deltaFill.notional
+                    : +(s.marginUSD * s.leverage).toFixed(2);
                   const rawPos = notional / fillPrice;
-                  const posSize = fillPrice >= 1000
-                    ? +rawPos.toFixed(6)
-                    : (fillPrice >= 1 ? +rawPos.toFixed(4) : (fillPrice >= 0.01 ? +rawPos.toFixed(2) : Math.round(rawPos)));
+                  const posSize = useDeltaFill
+                    ? deltaFill.size
+                    : (fillPrice >= 1000
+                      ? +rawPos.toFixed(6)
+                      : (fillPrice >= 1 ? +rawPos.toFixed(4) : (fillPrice >= 0.01 ? +rawPos.toFixed(2) : Math.round(rawPos))));
+                  const tradeMargin = useDeltaFill && deltaFill.margin > 0 ? deltaFill.margin : s.marginUSD;
                   const riskUSD = +(Math.max(0.01, stopLossDistance * posSize)).toFixed(2);
                   const rewardUSD = +(riskUSD * rrRatio).toFixed(2);
                   const liqPrice = this.derivativesEngine.calcLiquidationPrice({
@@ -1256,20 +1269,20 @@ class MondayAutoPilotDaemon {
                     rewardUSD,
                     rrRatio,
                     leverage: s.leverage,
-                    marginUSD: s.marginUSD,
+                    marginUSD: tradeMargin,
                     notionalUSD: notional,
                     liquidationPrice: liqPrice,
                     conditions: reasoning,
                     historicalContext: 'Supportive (24/7 Cloud Daemon)',
                     eventRisk: 'Low (Shield Verified)',
-                    aiReasoning: `24/7 Cloud Execution (${confluenceGrade} ${confluenceScore}%). Entry: $${fillPrice}, SL: $${sl}, TP: $${tp}, Margin: $${s.marginUSD} @ ${s.leverage}x.`,
+                    aiReasoning: `24/7 Cloud Execution (${confluenceGrade} ${confluenceScore}%). Entry: $${fillPrice}, SL: $${sl}, TP: $${tp}, Margin: $${tradeMargin} @ ${s.leverage}x.`,
                     confluenceScore,
                     confluenceGrade
                   });
                   if (trade) {
                     executedAny = true;
                     this.cloudStatus.lastCloudExecutionAt = new Date().toISOString();
-                    this.log(`✅ [24/7 CLOUD WEB] ${acct.userId.slice(0, 8)} ${asset} ${dir} | ID: ${trade.id} | Margin: $${s.marginUSD}`, 'SUCCESS');
+                    this.log(`✅ [24/7 CLOUD WEB] ${acct.userId.slice(0, 8)} ${asset} ${dir} | ID: ${trade.id} | Margin: $${tradeMargin}`, 'SUCCESS');
                     await this.syncTradeToSupabase(trade, acct.userId);
                   }
                 }

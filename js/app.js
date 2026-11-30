@@ -2052,6 +2052,7 @@ export class App {
     if (await this.verifyAutoPilotTarget() !== venue || !this.autoPilotEnabled || this.getAutoPilotTarget() !== venue) return;
     let executedPos;
     let deltaSlots;
+    let deltaFill = null;
     let deltaMirroredOk = venue !== 'both' || this.currentMarket !== 'Crypto';
     if (venue !== 'website' && this.currentMarket === 'Crypto') {
       try {
@@ -2063,6 +2064,12 @@ export class App {
           this.deltaSignalFills?.delete(asset);
           executedPos = response.order;
           deltaSlots = response.usedSlots;
+          deltaFill = {
+            price: Number(response.executedPrice) || 0,
+            size: Number(response.executedSize) || 0,
+            notional: Number(response.executedNotional) || 0,
+            margin: Number(response.executedMargin) || 0
+          };
           deltaMirroredOk = true;
           this.lastDeltaCapacityReason = null;
           window.dispatchEvent(new Event('delta-position-change'));
@@ -2095,6 +2102,17 @@ export class App {
         if (cloudOpen) {
           if (liveSettings.maxTrades < 900 && cloudOpen.length >= liveSettings.maxTrades) return null;
           if (cloudOpen.some(p => p.asset === asset)) return null;
+        }
+        if (venue === 'both' && deltaFill && deltaFill.price > 0 && deltaFill.size > 0) {
+          const slDist = Math.abs(deltaFill.price - orderPacket.stopLoss);
+          orderPacket.entry = deltaFill.price;
+          orderPacket.positionSize = deltaFill.size;
+          if (deltaFill.notional > 0) orderPacket.notionalUSD = deltaFill.notional;
+          if (deltaFill.margin > 0) orderPacket.marginUSD = deltaFill.margin;
+          if (slDist > 0) {
+            orderPacket.riskUSD = +(Math.max(0.01, slDist * deltaFill.size)).toFixed(2);
+            orderPacket.rewardUSD = +(orderPacket.riskUSD * (orderPacket.rrRatio || 2.0)).toFixed(2);
+          }
         }
         return this.executePaperDeskTrade(orderPacket);
       });

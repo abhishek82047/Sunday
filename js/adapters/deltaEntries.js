@@ -118,6 +118,17 @@ export class DeltaEntries {
       side: long ? 'buy' : 'sell', size, order_type: 'market_order',
       bracket_stop_loss_price: slStr, bracket_take_profit_price: tpStr });
     if (!placed.result?.id) throw new Error('Delta order acknowledgement unavailable');
-    return { order: placed.result, usedSlots: occupied.size + 1 };
+    const executedPrice = Number(placed.result?.average_fill_price) || price;
+    const executedSize = +(size * unit).toFixed(8);
+    const executedNotional = +(executedSize * executedPrice).toFixed(2);
+    const executedMargin = +(executedNotional / leverage).toFixed(2);
+    return {
+      order: placed.result,
+      usedSlots: occupied.size + 1,
+      executedSize,
+      executedPrice,
+      executedNotional,
+      executedMargin
+    };
   }
 }
