@@ -66,7 +66,7 @@ export class DeltaEntries {
       request('GET', '/v2/wallet/balances')
     ]);
     if (![positions, orders, wallet].every(r => Array.isArray(r?.result))) throw new Error('Incomplete Delta account snapshot');
-    if (orders.meta?.after) return { skipped: 'Open order snapshot incomplete', capacity: true };
+    if (positions.meta?.after || orders.meta?.after) return { skipped: 'Open order snapshot incomplete', capacity: true };
     const occupied = new Set(positions.result.filter(p => Number(p.size) !== 0).map(p => p.product_symbol));
     for (const order of orders.result) {
       if (!order.reduce_only && !order.bracket_order && !order.bracket_order_id) occupied.add(order.product_symbol);

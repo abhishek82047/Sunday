@@ -509,18 +509,39 @@ export class App {
 
       let changed = false;
 
-      // Index cloud trades by status
+      // Index cloud trades by status and keep remote device preferences synced across open tabs
       const cloudOpenMap = new Map();
       const cloudClosedMap = new Map();
       const cloudSignals = [];
+      const remoteControlRows = {};
 
       for (const ct of cloudTrades) {
+        if (ct.id === 'AP_TARGET_' + activeUserId) {
+          remoteControlRows.target = ct.strategy;
+          continue;
+        }
+        if (ct.id === 'AP_PREF_enabled_' + activeUserId) {
+          try { remoteControlRows.enabled = JSON.parse(ct.strategy); } catch {}
+          continue;
+        }
+        if (ct.id === 'AP_PREF_risk_' + activeUserId) {
+          try { remoteControlRows.risk = JSON.parse(ct.strategy); } catch {}
+          continue;
+        }
         if (ct.id.startsWith('AP_TARGET_') || ct.id.startsWith('AP_PREF_')) continue;
         if (ct.status === 'CONFIG' || ct.id.startsWith('CONFIG_')) {
           if (ct.strategy) {
             try {
               const cloudSet = JSON.parse(ct.strategy);
               if (cloudSet) {
+                if (!remoteControlRows.configRisk && cloudSet.autopilotSettings &&
+                    (ct.id === 'CONFIG_AUTOPILOT_' + activeUserId || ct.user_id === activeUserId)) {
+                  remoteControlRows.configRisk = cloudSet.autopilotSettings;
+                }
+                if (typeof cloudSet.autoPilotEnabled === 'boolean' &&
+                    (ct.id === 'CONFIG_AUTOPILOT_' + activeUserId || ct.user_id === activeUserId)) {
+                  remoteControlRows.configEnabled = cloudSet.autoPilotEnabled;
+                }
                 // 3. Pinned User Watchlist
                 if (Array.isArray(cloudSet.watchlist) && cloudSet.watchlist.length > 0) {
                   localStorage.setItem('monday_user_watchlist', JSON.stringify(cloudSet.watchlist));
@@ -569,6 +590,10 @@ export class App {
             cloudClosedMap.set(ct.id, ct);
           }
         }
+      }
+
+      if (typeof this.applyRemoteControlRows === 'function') {
+        this.applyRemoteControlRows(activeUserId, remoteControlRows);
       }
 
       // 1. Reconcile existing local open positions:
@@ -1128,6 +1153,87 @@ export class App {
     return true;
   }
 
+  withPaperExecLock(fn) {
+    const prev = this._paperExecLock || Promise.resolve();
+    const next = prev.then(() => fn(), () => fn());
+    const tracked = next.finally(() => {
+      if (this._paperExecLock === tracked) this._paperExecLock = null;
+    });
+    this._paperExecLock = tracked;
+    return tracked;
+  }
+
+  async fetchCloudOpenPositionsSnapshot() {
+    try {
+      const cfg = window?.MONDAY_SUPABASE_CONFIG;
+      const user = this.authManager?.getUserId?.();
+      const token = await this.authManager?.getAuthToken?.();
+      if (!cfg?.url || !cfg?.anonKey || !user) return null;
+      if (user !== 'guest_autopilot' && (!token || token === cfg.anonKey)) return null;
+      const res = await fetch(
+        `${cfg.url}/rest/v1/paper_trades?user_id=eq.${encodeURIComponent(user)}&status=eq.OPEN&select=id,asset,status`,
+        {
+          headers: { apikey: cfg.anonKey, Authorization: 'Bearer ' + (token || cfg.anonKey) },
+          cache: 'no-store'
+        }
+      );
+      if (!res.ok) return null;
+      const rows = await res.json();
+      if (!Array.isArray(rows)) return null;
+      return rows.filter(r => r && typeof r.id === 'string' && typeof r.asset === 'string' && r.status === 'OPEN');
+    } catch {
+      return null;
+    }
+  }
+
+  applyRemoteControlRows(user, remote = {}) {
+    if (!user || user !== this.authManager?.getUserId?.()) return;
+    const pendingCtrl = localStorage.getItem('sunday_pending_controls_' + user);
+    const pendingTarget = localStorage.getItem('ap_target_pending_' + user);
+
+    if (!pendingTarget && remote.target && ['website', 'delta', 'both'].includes(remote.target)) {
+      const prevSaved = localStorage.getItem('ap_target_saved_' + user);
+      const prevCur = localStorage.getItem('sunday_autopilot_target_v1');
+      if (prevSaved !== remote.target || prevCur !== remote.target) {
+        localStorage.setItem('ap_target_saved_' + user, remote.target);
+        localStorage.setItem('sunday_autopilot_target_v1', remote.target);
+        window.dispatchEvent(new CustomEvent('autopilot-target-synced', { detail: remote.target }));
+      }
+    }
+
+    if (pendingCtrl) return;
+
+    const remoteEnabled = typeof remote.enabled === 'boolean'
+      ? remote.enabled
+      : (typeof remote.configEnabled === 'boolean' ? remote.configEnabled : null);
+    if (remoteEnabled !== null && remoteEnabled !== this.autoPilotEnabled) {
+      this.autoPilotEnabled = remoteEnabled;
+      localStorage.setItem('monday_auto_pilot', String(remoteEnabled));
+      this.ui?.updateAutoPilotUI?.(remoteEnabled);
+    }
+
+    const src = (remote.risk && typeof remote.risk === 'object')
+      ? remote.risk
+      : ((remote.configRisk && typeof remote.configRisk === 'object') ? remote.configRisk : null);
+    if (src) {
+      const cur = this.getAutoPilotSettings();
+      const next = {
+        marginUSD: Math.max(0.1, Math.min(10000, parseFloat(src.marginUSD) || cur.marginUSD)),
+        leverage: Math.max(1, Math.min(200, parseInt(src.leverage, 10) || cur.leverage)),
+        maxTrades: Math.max(1, Math.min(100, parseInt(src.maxTrades, 10) || cur.maxTrades)),
+        minConfluence: Math.max(50, Math.min(95, parseInt(src.minConfluence, 10) || cur.minConfluence)),
+        minRR: Math.max(1.5, Math.min(5.0, parseFloat(src.minRR) || cur.minRR)),
+        eventShieldEnabled: src.eventShieldEnabled !== false
+      };
+      const changed = Object.keys(next).some(k => next[k] !== cur[k]);
+      if (changed) {
+        localStorage.setItem('monday_autopilot_settings', JSON.stringify(next));
+        this.ui?.updateAutoPilotUI?.(this.autoPilotEnabled);
+        window.dispatchEvent(new CustomEvent('autopilot-settings-synced', { detail: next }));
+      }
+    }
+  }
+
   refreshAccountControls() {
     void this.syncAccountPreferences();
     void this.verifyAutoPilotTarget();
@@ -1475,8 +1581,8 @@ export class App {
         const htfDir = strategyResult.htfTrend?.direction;
         const execDir = dir;
         const directionAligned = (htfDir === 'BULLISH' && execDir === 'LONG') || (htfDir === 'BEARISH' && execDir === 'SHORT');
-        if (directionAligned && this.getAutoPilotTarget() === 'website') {
-          this.processAutoPilotExecution(asset, dir, strategyResult);
+        if (directionAligned && this.getAutoPilotTarget() === 'website' && !this.isAutoPilotScanning) {
+          this.processAutoPilotExecution(asset, dir, strategyResult, 'website');
         } else {
           console.warn(`[HTF Gate / StateTransition] Blocked ${asset} ${execDir}: 1H trend is ${htfDir}.`);
         }
@@ -1599,51 +1705,68 @@ export class App {
       }
       if (!permitsVenue(venue, 'website')) return;
     }
-    const settings = this.getAutoPilotSettings();
+    const result = await this.withPaperExecLock(async () => {
+      const liveSettings = this.getAutoPilotSettings();
+      if (!this.autoPilotEnabled) return null;
 
-    // Check max concurrent trades limit
-    if (settings.maxTrades < 900 && this.paperTrader.openPositions.length >= settings.maxTrades) {
-      console.warn(`[Auto-Pilot Fill] Max ${settings.maxTrades} trades already open. Skipping fill for ${signal.asset}.`);
-      return;
-    }
+      // Check max concurrent trades limit locally & against live Supabase OPEN positions
+      if (liveSettings.maxTrades < 900 && this.paperTrader.openPositions.length >= liveSettings.maxTrades) {
+        console.warn(`[Auto-Pilot Fill] Max ${liveSettings.maxTrades} trades already open. Skipping fill for ${signal.asset}.`);
+        return null;
+      }
 
-    // Check duplicate position on same asset
-    if (this.paperTrader.openPositions.some(p => p.asset === signal.asset)) {
-      return;
-    }
+      if (this.paperTrader.openPositions.some(p => p.asset === signal.asset)) {
+        return null;
+      }
 
-    const lev = settings.leverage || (this.currentMarket === 'India' ? 5 : 20);
-    const marginUSD = settings.marginUSD || 100;
-    const notional = +(marginUSD * lev).toFixed(2);
-    const rawPos = notional / signal.entryPrice;
-    const posSize = signal.entryPrice >= 1000
-      ? +rawPos.toFixed(6)
-      : (signal.entryPrice >= 1 ? +rawPos.toFixed(4) : +rawPos.toFixed(2));
-    const rr = Number(signal.riskReward) || 2.0;
+      const cloudOpen = await this.fetchCloudOpenPositionsSnapshot();
+      if (cloudOpen) {
+        if (liveSettings.maxTrades < 900 && cloudOpen.length >= liveSettings.maxTrades) {
+          console.warn(`[Auto-Pilot Fill] Cloud already holds ${cloudOpen.length}/${liveSettings.maxTrades} open trades. Skipping ${signal.asset}.`);
+          return null;
+        }
+        if (cloudOpen.some(p => p.asset === signal.asset)) {
+          return null;
+        }
+      }
 
-    const trade = this.paperTrader.executePaperTrade({
-      asset: signal.asset,
-      market: this.currentMarket || 'Crypto',
-      direction: signal.direction,
-      entry: signal.entryPrice,
-      stopLoss: signal.stopLossPrice,
-      target: signal.takeProfitPrice,
-      leverage: lev,
-      marginUSD: marginUSD,
-      notionalUSD: notional,
-      positionSize: posSize,
-      rrRatio: rr,
-      riskUSD: marginUSD,
-      rewardUSD: +(marginUSD * rr).toFixed(2)
+      const lev = liveSettings.leverage || (this.currentMarket === 'India' ? 5 : 20);
+      const marginUSD = liveSettings.marginUSD || 100;
+      const notional = +(marginUSD * lev).toFixed(2);
+      const rawPos = notional / signal.entryPrice;
+      const posSize = signal.entryPrice >= 1000
+        ? +rawPos.toFixed(6)
+        : (signal.entryPrice >= 1 ? +rawPos.toFixed(4) : +rawPos.toFixed(2));
+      const rr = Number(signal.riskReward) || 2.0;
+
+      const created = this.paperTrader.executePaperTrade({
+        asset: signal.asset,
+        market: this.currentMarket || 'Crypto',
+        direction: signal.direction,
+        entry: signal.entryPrice,
+        stopLoss: signal.stopLossPrice,
+        target: signal.takeProfitPrice,
+        leverage: lev,
+        marginUSD: marginUSD,
+        notionalUSD: notional,
+        positionSize: posSize,
+        rrRatio: rr,
+        riskUSD: marginUSD,
+        rewardUSD: +(marginUSD * rr).toFixed(2)
+      });
+
+      if (created) {
+        await this.syncTradeToSupabase(created).catch(() => { });
+      }
+      return created;
     });
 
-    if (trade) {
-      signal.tradeId = trade.id;
+    if (result) {
+      signal.tradeId = result.id;
       signal.inPortfolio = true;
       this.updateTradeJournalAndStats();
       this.ui.updateOpenPositions(this.paperTrader.openPositions);
       this.ui.updateHeaderAccountHUD(this.paperTrader.getLiveEquity());
-      this.syncTradeToSupabase(trade).catch(() => { });
       this.ui.showToast('🤖 Auto-Pilot Position Filled', `${signal.asset} ${signal.direction} Limit Order filled @ $${signal.entryPrice}!`, 'success');
       this.voiceAssistant.speak(`Auto-pilot position filled for ${signal.asset} ${signal.direction}. Stoploss and target armed.`);
     }
@@ -1657,7 +1780,7 @@ export class App {
     }
 
     const settings = this.getAutoPilotSettings();
-    const openPositions = venue === 'website' ? this.paperTrader.openPositions : [];
+    const openPositions = permitsVenue(venue, 'website') ? this.paperTrader.openPositions : [];
     const currentOpenCount = openPositions.length;
     const currSym = this.currentMarket === 'India' ? '₹' : '$';
 
@@ -1690,7 +1813,7 @@ export class App {
     }
 
     // 1. Max Concurrent Trades Guardrail (Bypassed when >= 900 for testing)
-    if (settings.maxTrades < 900 && currentOpenCount >= settings.maxTrades) {
+    if (venue === 'website' && settings.maxTrades < 900 && currentOpenCount >= settings.maxTrades) {
       this.ui.appendAutonomousDecisionCard({
         action: 'SKIPPED',
         asset,
@@ -1894,10 +2017,20 @@ export class App {
         this.ui.showToast('Delta Auto-Pilot', err.message, 'warning');
       }
     }
-    if (permitsVenue(venue, 'website') && (venue !== 'both' || await this.verifyAutoPilotTarget() === venue) && this.autoPilotEnabled && this.getAutoPilotTarget() === venue &&
-        this.paperTrader.openPositions.length < settings.maxTrades &&
-        !this.paperTrader.openPositions.some(p => p.asset === asset)) {
-      executedPos = await this.executePaperDeskTrade(orderPacket) || executedPos;
+    if (permitsVenue(venue, 'website') && (venue !== 'both' || await this.verifyAutoPilotTarget() === venue) && this.autoPilotEnabled && this.getAutoPilotTarget() === venue) {
+      const paperPos = await this.withPaperExecLock(async () => {
+        const liveSettings = this.getAutoPilotSettings();
+        if (!this.autoPilotEnabled || this.getAutoPilotTarget() !== venue) return null;
+        if (liveSettings.maxTrades < 900 && this.paperTrader.openPositions.length >= liveSettings.maxTrades) return null;
+        if (this.paperTrader.openPositions.some(p => p.asset === asset)) return null;
+        const cloudOpen = await this.fetchCloudOpenPositionsSnapshot();
+        if (cloudOpen) {
+          if (liveSettings.maxTrades < 900 && cloudOpen.length >= liveSettings.maxTrades) return null;
+          if (cloudOpen.some(p => p.asset === asset)) return null;
+        }
+        return this.executePaperDeskTrade(orderPacket);
+      });
+      executedPos = paperPos || executedPos;
     }
     if (!executedPos) {
       console.warn(`[Auto-Pilot] Execution skipped or blocked by risk firewall for ${asset}`);
@@ -2048,7 +2181,7 @@ export class App {
     const liveMetrics = this.paperTrader.getLiveEquity();
     this.ui.updateHeaderAccountHUD(liveMetrics);
     this.updateTradeJournalAndStats();
-    this.syncTradeToSupabase(newPos);
+    await this.syncTradeToSupabase(newPos).catch(() => {});
     if (this.signalEngine) {
       this.signalEngine.registerExecutedPosition(newPos);
     }
