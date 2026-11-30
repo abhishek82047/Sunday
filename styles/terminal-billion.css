@@ -8345,9 +8345,34 @@ html, body {
 
 .signal-actions-row {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
   gap: 8px;
   margin-top: 4px;
+}
+.signal-live-telemetry {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid rgba(56, 189, 248, 0.14);
+  font-size: 0.71rem;
+  font-weight: 600;
+  color: #cbd5e1;
+}
+.signal-tp-track {
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.18);
+  overflow: hidden;
+  margin-top: 4px;
+}
+.signal-tp-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s ease;
 }
 .signal-action-btn {
   font-family: var(--font-sans, 'Inter', sans-serif);

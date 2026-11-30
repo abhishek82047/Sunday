@@ -1135,13 +1135,13 @@ export class TerminalUI {
 
     const assetFilterTray = document.getElementById('signals_asset_filter_tray');
     if (assetFilterTray) {
-      assetFilterTray.querySelectorAll('.asset-pill-filter').forEach(pill => {
-        pill.addEventListener('click', () => {
-          assetFilterTray.querySelectorAll('.asset-pill-filter').forEach(p => p.classList.remove('active'));
-          pill.classList.add('active');
-          this.signalsAssetFilter = pill.dataset.asset || 'ALL';
-          this.renderSignalsPage();
-        });
+      assetFilterTray.addEventListener('click', (e) => {
+        const pill = e.target.closest('.asset-pill-filter');
+        if (!pill) return;
+        assetFilterTray.querySelectorAll('.asset-pill-filter').forEach(p => p.classList.remove('active'));
+        pill.classList.add('active');
+        this.signalsAssetFilter = pill.dataset.asset || 'ALL';
+        this.renderSignalsPage();
       });
     }
 
@@ -3967,11 +3967,15 @@ export class TerminalUI {
     let pendingCount = 0;
     let activeCount = 0;
     let hitCount = 0;
+    let lossCount = 0;
     let completedCount = 0;
     let expiredCount = 0;
+    let windowCompletedCount = 0;
     let cumulativeR = 0;
+    const assetCounts = new Map();
 
     signals.forEach(s => {
+      if (s.asset) assetCounts.set(s.asset, (assetCounts.get(s.asset) || 0) + 1);
       if (s.status === 'PENDING') {
         pendingCount++;
       } else if (s.status === 'ACTIVE') {
@@ -3980,16 +3984,19 @@ export class TerminalUI {
         completedCount++;
         const closedTime = Number(s.closedAt || s.issuedAt || 0);
         const inWindow = !is24H || (closedTime > 0 && (now - closedTime <= 24 * 60 * 60 * 1000));
-        if (s.status === 'REVERSAL_EXIT' && inWindow) cumulativeR += Number(s.realizedR || 0);
-        if (s.status === 'TP_HIT') {
-          if (inWindow) {
-            hitCount++;
-            cumulativeR += Number(s.realizedR || s.riskReward || 2.0);
-          }
-        } else if (s.status === 'SL_HIT') {
-          if (inWindow) {
-            cumulativeR -= 1.0;
-          }
+        if (inWindow) windowCompletedCount++;
+        if (s.status === 'REVERSAL_EXIT' && inWindow) {
+          const r = Number(s.realizedR || 0);
+          cumulativeR += r;
+          if (r > 0) hitCount++;
+          else if (r < 0) lossCount++;
+        }
+        if (s.status === 'TP_HIT' && inWindow) {
+          hitCount++;
+          cumulativeR += Number(s.realizedR || s.riskReward || 2.0);
+        } else if (s.status === 'SL_HIT' && inWindow) {
+          lossCount++;
+          cumulativeR -= 1.0;
         }
       } else if (s.status === 'EXPIRED' || s.status === 'INVALIDATED') {
         expiredCount++;
@@ -4002,6 +4009,7 @@ export class TerminalUI {
     const caption = statActive?.parentElement?.querySelector('.audit-sub');
     if (caption && capacity) caption.textContent = capacity.used + ' / ' + capacity.limit + ' position slots used';
     const statHit = document.getElementById('signals_stat_hit');
+    const statHitSub = statHit?.parentElement?.querySelector('.audit-sub');
     const statAlpha = document.getElementById('signals_stat_alpha');
     const statAlphaSub = document.getElementById('signals_stat_alpha_sub');
     const chipAll = document.getElementById('signals_chip_all_count');
@@ -4013,19 +4021,41 @@ export class TerminalUI {
     if (statPending) statPending.textContent = pendingCount;
     if (statActive) statActive.textContent = activeCount;
     if (statHit) statHit.textContent = hitCount;
+    if (statHitSub) {
+      const decCount = hitCount + lossCount;
+      const winPct = decCount > 0 ? ((hitCount / decCount) * 100).toFixed(1) : '0.0';
+      statHitSub.textContent = decCount > 0 ? `${hitCount}W / ${lossCount}L • ${winPct}% Win Rate` : 'Full take-profit realized';
+    }
     if (statAlpha) {
       const isPos = cumulativeR >= 0;
       statAlpha.textContent = `${isPos ? '+' : ''}${cumulativeR.toFixed(2)}R`;
       statAlpha.className = `audit-val ${isPos ? 'text-bullish' : 'text-bearish'}`;
     }
     if (statAlphaSub) {
-      statAlphaSub.textContent = is24H ? 'Last 24h realized alpha' : 'All-time realized signal performance';
+      const avgR = windowCompletedCount > 0 ? (cumulativeR / windowCompletedCount) : 0;
+      const avgStr = windowCompletedCount > 0 ? ` • Avg ${avgR >= 0 ? '+' : ''}${avgR.toFixed(2)}R/trade` : '';
+      statAlphaSub.textContent = (is24H ? 'Last 24h realized alpha' : 'All-time realized alpha') + avgStr;
     }
     if (chipAll) chipAll.textContent = signals.length;
     if (chipPending) chipPending.textContent = pendingCount;
     if (chipActive) chipActive.textContent = activeCount;
     if (chipCompleted) chipCompleted.textContent = completedCount;
     if (chipExpired) chipExpired.textContent = expiredCount;
+
+    // Populate dynamic asset filter pills across all active coins (ALGO, APT, BTC, etc.)
+    const assetTray = document.getElementById('signals_asset_filter_tray');
+    if (assetTray && assetCounts.size > 0) {
+      const sortedAssets = Array.from(assetCounts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+      if (this.signalsAssetFilter !== 'ALL' && !assetCounts.has(this.signalsAssetFilter)) {
+        this.signalsAssetFilter = 'ALL';
+      }
+      assetTray.innerHTML = [
+        `<button class="asset-pill-filter ${this.signalsAssetFilter === 'ALL' ? 'active' : ''}" data-asset="ALL" type="button">All Assets (${signals.length})</button>`,
+        ...sortedAssets.map(([sym, cnt]) =>
+          `<button class="asset-pill-filter ${this.signalsAssetFilter === sym ? 'active' : ''}" data-asset="${sym}" type="button">${sym} (${cnt})</button>`
+        )
+      ].join('');
+    }
 
     // Filter displayed signals
     let displayed = signals.filter(s => {
@@ -4040,12 +4070,17 @@ export class TerminalUI {
       displayed = displayed.filter(s => s.asset === this.signalsAssetFilter);
     }
 
-    // Always sort Active and Pending signals to the top for a crisp, actionable desk
+    // Prioritize: In-Portfolio Live -> Pending Actionable Limits -> Triggered Active -> Completed -> Expired
     displayed.sort((a, b) => {
-      const statusOrder = { 'ACTIVE': 3, 'PENDING': 2, 'TP_HIT': 1, 'SL_HIT': 1, 'EXPIRED': 0, 'INVALIDATED': 0 };
-      const sA = statusOrder[a.status] !== undefined ? statusOrder[a.status] : 1;
-      const sB = statusOrder[b.status] !== undefined ? statusOrder[b.status] : 1;
-      if (sB !== sA) return sB - sA;
+      const rankOf = (sig) => {
+        if (sig.status === 'ACTIVE' && sig.inPortfolio) return 4;
+        if (sig.status === 'PENDING') return 3;
+        if (sig.status === 'ACTIVE') return 2;
+        if (sig.status === 'TP_HIT' || sig.status === 'SL_HIT' || sig.status === 'REVERSAL_EXIT') return 1;
+        return 0;
+      };
+      const diff = rankOf(b) - rankOf(a);
+      if (diff !== 0) return diff;
       return (b.issuedAt || 0) - (a.issuedAt || 0);
     });
 
@@ -4120,6 +4155,40 @@ export class TerminalUI {
       const timeStr = issueDate.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true });
       const dateStr = issueDate.toLocaleDateString('en-US', { day: 'numeric', month: 'short', year: 'numeric' });
 
+      // Live market telemetry (LTP + distance to entry / floating R & TP progress)
+      const ltp = Number(this.callbacks.onGetAssetPrice?.(s.asset) || 0);
+      const entryNum = Number(s.entryPrice || 0);
+      const slNum = Number(s.stopLossPrice || 0);
+      const tpNum = Number(s.takeProfitPrice || 0);
+      let liveTelemetryHtml = '';
+      if (ltp > 0 && (s.status === 'PENDING' || s.status === 'ACTIVE')) {
+        const ltpStr = this.formatSignalPrice(ltp, s.currencySymbol);
+        if (s.status === 'PENDING' && entryNum > 0) {
+          const distPct = Math.abs((ltp - entryNum) / entryNum * 100);
+          liveTelemetryHtml = `
+            <div class="signal-live-telemetry">
+              <span>Live: <b class="text-cyan">${ltpStr}</b></span>
+              <span style="color:#fbbf24;">${distPct <= 0.15 ? '⚡ At Entry Zone' : `${distPct.toFixed(2)}% to Entry`}</span>
+            </div>`;
+        } else if (s.status === 'ACTIVE' && entryNum > 0 && slNum > 0 && tpNum > 0) {
+          const riskDist = Math.abs(entryNum - slNum);
+          const rewardDist = Math.abs(tpNum - entryNum);
+          const liveR = riskDist > 0 ? (isLong ? (ltp - entryNum) / riskDist : (entryNum - ltp) / riskDist) : 0;
+          const tpPct = rewardDist > 0 ? Math.max(0, Math.min(100, (isLong ? (ltp - entryNum) / rewardDist : (entryNum - ltp) / rewardDist) * 100)) : 0;
+          const isUp = liveR >= 0;
+          liveTelemetryHtml = `
+            <div class="signal-live-telemetry" style="flex-direction:column; align-items:stretch;">
+              <div style="display:flex; justify-content:space-between; align-items:center;">
+                <span>Live: <b class="text-cyan">${ltpStr}</b></span>
+                <span class="${isUp ? 'text-bullish' : 'text-bearish'}" style="font-weight:800;">${isUp ? '+' : ''}${liveR.toFixed(2)}R ${isUp ? `(${Math.round(tpPct)}% to TP)` : '(Near SL)'}</span>
+              </div>
+              <div class="signal-tp-track">
+                <div class="signal-tp-fill" style="width:${tpPct.toFixed(1)}%; background:${isUp ? '#10b981' : '#f43f5e'};"></div>
+              </div>
+            </div>`;
+        }
+      }
+
       // Rationale list
       const rationaleHtml = (s.rationale || []).map(r => `
         <div class="signal-rationale-item">
@@ -4154,6 +4223,8 @@ export class TerminalUI {
               <div class="signal-validity-fill" id="fill_${s.id}" style="width: ${progressPct.toFixed(1)}%;"></div>
             </div>
           ` : ''}
+
+          ${liveTelemetryHtml}
 
           <div class="signal-levels-grid">
             <div class="signal-level-box">

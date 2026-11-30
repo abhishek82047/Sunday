@@ -153,6 +153,7 @@ export class App {
         this.authManager.setSupabaseConfig(url, anonKey);
       },
       onGetSignals: (filter) => this.signalEngine.getSignals(filter),
+      onGetAssetPrice: (asset) => this.getActiveAdapter()?.getCurrentPrice?.(asset) || 0,
       onGetTradeCapacity: () => ({ used: this.paperTrader.openPositions.length, limit: this.getAutoPilotSettings().maxTrades }),
       onGetActiveSignalsCount: () => this.signalEngine.getActiveCount(),
       onClearSignals: async () => {
