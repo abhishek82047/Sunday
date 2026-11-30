@@ -137,6 +137,9 @@ class MondayAutoPilotDaemon {
 
   getSupabaseHeaders(useServiceRole = true) {
     const key = this.getSupabaseKey(useServiceRole);
+    if (String(key).startsWith('sb_')) {
+      return { 'apikey': key };
+    }
     return {
       'apikey': key,
       'Authorization': `Bearer ${key}`
@@ -1003,8 +1006,7 @@ class MondayAutoPilotDaemon {
     if (!user || !this.autoPilotEnabled) return false;
     try {
       // Authenticated accounts have private route rows under Supabase RLS.
-      const key = process.env.SUPABASE_SERVICE_ROLE_KEY || SUPABASE_KEY;
-      const target = await readTarget(SUPABASE_URL, { apikey: key, Authorization: 'Bearer ' + key }, user);
+      const target = await readTarget(SUPABASE_URL, this.getSupabaseHeaders(true), user);
       return user === this.paperTrader.userId && this.autoPilotEnabled && permitsVenue(target, 'website');
     } catch {
       return false;

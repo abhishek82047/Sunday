@@ -9,6 +9,9 @@ import { StrategyEngine } from '../js/engine/strategyEngine.js';
 
 const SUPABASE_URL = process.env.SUPABASE_URL || 'https://hcvctibbjytxsuccopph.supabase.co';
 const SUPABASE_KEY = process.env.SUPABASE_KEY || 'sb_publishable_KX4pLYap1XH7n8V4YRKviw_eCpenQ1e';
+const getSupabaseHeaders = () => String(SUPABASE_KEY).startsWith('sb_')
+  ? { 'apikey': SUPABASE_KEY }
+  : { 'apikey': SUPABASE_KEY, 'Authorization': `Bearer ${SUPABASE_KEY}` };
 
 const TARGET_ASSETS = [
   'BTC', 'ETH', 'SOL', 'XRP', 'ADA', 'AVAX', 'NEAR', 'LINK',
@@ -88,10 +91,7 @@ async function runDaemon() {
   let existingSignals = [];
   try {
     const res = await fetch(`${SUPABASE_URL}/rest/v1/paper_trades?select=*&status=like.SIGNAL_*&order=created_at.desc&limit=60`, {
-      headers: {
-        'apikey': SUPABASE_KEY,
-        'Authorization': `Bearer ${SUPABASE_KEY}`
-      }
+      headers: getSupabaseHeaders()
     });
     if (res.ok) {
       existingSignals = await res.json();
@@ -264,8 +264,7 @@ async function runDaemon() {
       const res = await fetch(`${SUPABASE_URL}/rest/v1/paper_trades`, {
         method: 'POST',
         headers: {
-          'apikey': SUPABASE_KEY,
-          'Authorization': `Bearer ${SUPABASE_KEY}`,
+          ...getSupabaseHeaders(),
           'Content-Type': 'application/json',
           'Prefer': 'resolution=merge-duplicates'
         },
