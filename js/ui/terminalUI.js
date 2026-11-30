@@ -4070,12 +4070,20 @@ export class TerminalUI {
       displayed = displayed.filter(s => s.asset === this.signalsAssetFilter);
     }
 
-    // Prioritize: In-Portfolio Live -> Pending Actionable Limits -> Triggered Active -> Completed -> Expired
+    const getLiveVenues = (sig) => this.callbacks.onGetSignalLiveVenues
+      ? this.callbacks.onGetSignalLiveVenues(sig)
+      : { web: Boolean(sig.inPortfolio), delta: false };
+
+    // Prioritize: Both Web+Delta -> Web or Delta Live -> Pending Actionable Limits -> Triggered Active -> Completed -> Expired
     displayed.sort((a, b) => {
       const rankOf = (sig) => {
-        if (sig.status === 'ACTIVE' && sig.inPortfolio) return 4;
+        if (sig.status === 'ACTIVE') {
+          const v = getLiveVenues(sig);
+          if (v.web && v.delta) return 5;
+          if (v.web || v.delta) return 4;
+          return 2;
+        }
         if (sig.status === 'PENDING') return 3;
-        if (sig.status === 'ACTIVE') return 2;
         if (sig.status === 'TP_HIT' || sig.status === 'SL_HIT' || sig.status === 'REVERSAL_EXIT') return 1;
         return 0;
       };
@@ -4115,16 +4123,29 @@ export class TerminalUI {
       const dirClass = isLong ? 'long' : 'short';
 
       // Status Badge Config
+      const liveVenues = getLiveVenues(s);
+      const inWeb = Boolean(liveVenues?.web);
+      const inDelta = Boolean(liveVenues?.delta);
+
       let statusClass = 'pending';
       let statusLabel = '🟡 PENDING LIMIT';
       let timingPillText = 'Archived';
 
       if (s.status === 'ACTIVE') {
-        statusClass = 'active';
-        if (s.inPortfolio) {
-          statusLabel = '🟢 ACTIVE IN-PORTFOLIO';
-          timingPillText = '⚡ Live In Portfolio';
+        if (inWeb && inDelta) {
+          statusClass = 'active-both';
+          statusLabel = '🟢⚡ LIVE IN WEB + DELTA';
+          timingPillText = '🌐 Web & ⚡ Delta Live';
+        } else if (inWeb) {
+          statusClass = 'active';
+          statusLabel = '🟢 ACTIVE IN WEB';
+          timingPillText = '🌐 Live In Web Portfolio';
+        } else if (inDelta) {
+          statusClass = 'active-delta';
+          statusLabel = '⚡ ACTIVE IN DELTA';
+          timingPillText = '⚡ Live In Delta India';
         } else {
+          statusClass = 'active';
           statusLabel = '⚡ LIMIT TRIGGERED';
           timingPillText = '🎯 Limit Triggered';
         }

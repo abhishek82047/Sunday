@@ -154,6 +154,7 @@ export class App {
       },
       onGetSignals: (filter) => this.signalEngine.getSignals(filter),
       onGetAssetPrice: (asset) => this.getActiveAdapter()?.getCurrentPrice?.(asset) || 0,
+      onGetSignalLiveVenues: (sig) => this.getSignalLiveVenues(sig),
       onGetTradeCapacity: () => ({ used: this.paperTrader.openPositions.length, limit: this.getAutoPilotSettings().maxTrades }),
       onGetActiveSignalsCount: () => this.signalEngine.getActiveCount(),
       onClearSignals: async () => {
@@ -178,6 +179,9 @@ export class App {
         } catch (e) { }
       },
       onSignalsPageOpen: () => {
+        if (typeof this.refreshDeltaLivePositions === 'function') {
+          this.refreshDeltaLivePositions(true).catch(() => { });
+        }
         if (this.signalEngine && this.cryptoAdapter) {
           this.signalEngine.auditDowntimeSignals(this.cryptoAdapter).then(res => {
             if (res && res.length > 0 && this.ui) {
@@ -207,6 +211,11 @@ export class App {
         await this.handleAutoPilotSignalFill(signal);
       }
     });
+    if (typeof window !== 'undefined') {
+      window.addEventListener('delta-position-change', () => {
+        this.refreshDeltaLivePositions(true).catch(() => { });
+      });
+    }
     this.ui.updateSignalsBadge(this.signalEngine.getActiveCount());
 
     // Voice Assistant with natural Indian and English profiles
@@ -2430,6 +2439,48 @@ export class App {
     } catch (e) {
       console.warn('[App] Supabase signal sync offline/failed:', e.message);
     }
+  }
+
+  async refreshDeltaLivePositions(force = false) {
+    const adapter = typeof window !== 'undefined' ? window.deltaIndiaAdapter : null;
+    if (!adapter || typeof adapter.getPositions !== 'function') return this._deltaLivePositions || [];
+    const now = Date.now();
+    if (!force && this._deltaLiveFetchedAt && (now - this._deltaLiveFetchedAt < 8000)) {
+      return this._deltaLivePositions || [];
+    }
+    if (this._fetchingDeltaLive) return this._deltaLivePositions || [];
+    this._fetchingDeltaLive = true;
+    try {
+      const res = await adapter.getPositions();
+      const rawList = Array.isArray(res) ? res : (Array.isArray(res?.positions) ? res.positions : []);
+      this._deltaLivePositions = rawList.filter(p => Number(p.size || 0) !== 0);
+      this._deltaLiveFetchedAt = Date.now();
+      if (this.ui?.currentSaaSPage === 'signals') {
+        this.ui.renderSignalsPage();
+      }
+    } catch {
+      // Keep previous snapshot if offline / Delta not connected
+    } finally {
+      this._fetchingDeltaLive = false;
+    }
+    return this._deltaLivePositions || [];
+  }
+
+  getSignalLiveVenues(sig) {
+    if (!sig) return { web: false, delta: false };
+    const asset = String(sig.asset || '').toUpperCase();
+    const dir = String(sig.direction || '').toUpperCase();
+    const web = Boolean(sig.inPortfolio) || (this.paperTrader?.openPositions || []).some(
+      p => String(p.asset || '').toUpperCase() === asset && (!dir || String(p.direction || '').toUpperCase() === dir)
+    );
+    const delta = (this._deltaLivePositions || []).some(p => {
+      const size = Number(p.size || 0);
+      if (size === 0) return false;
+      const sym = String(p.product_symbol || '').replace(/USD$/i, '').toUpperCase();
+      const pDir = size > 0 ? 'LONG' : 'SHORT';
+      return sym === asset && (!dir || pDir === dir);
+    });
+    return { web, delta };
   }
 
   async enrichGenericSignalRationales() {
