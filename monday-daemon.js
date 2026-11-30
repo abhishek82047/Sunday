@@ -1164,9 +1164,13 @@ class MondayAutoPilotDaemon {
           acct.route = route;
 
           let executedAny = false;
+          let deltaAccepted = false;
+          let deltaAlreadyHas = false;
+          let deltaSkipReason = '';
+          const deltaAttempted = permitsVenue(route, 'delta') && acct.deltaApiKey && acct.deltaApiSecret;
 
           // 1. Live Delta Exchange India 24/7 Cloud Execution
-          if (permitsVenue(route, 'delta') && acct.deltaApiKey && acct.deltaApiSecret) {
+          if (deltaAttempted) {
             try {
               const result = await this.deltaEntries.submit(
                 acct.userId,
@@ -1193,21 +1197,30 @@ class MondayAutoPilotDaemon {
 
               if (result?.order?.id) {
                 executedAny = true;
+                deltaAccepted = true;
                 this.cloudStatus.lastCloudExecutionAt = new Date().toISOString();
                 this.cloudStatus.lastDeltaSkipReason = null;
                 this.log(`⚡ [24/7 CLOUD DELTA] ${acct.userId.slice(0, 8)} ${asset} ${dir} @ $${livePrice} | Margin: $${s.marginUSD} @ ${s.leverage}x | Order: ${result.order.id}`, 'SUCCESS');
               } else if (result?.skipped) {
+                deltaSkipReason = result.skipped;
+                if (result.skipped === 'Existing Delta exposure') deltaAlreadyHas = true;
                 this.cloudStatus.lastDeltaSkipReason = `${asset}: ${result.skipped}`;
                 this.log(`[24/7 Cloud Delta] Skipped ${acct.userId.slice(0, 8)} ${asset}: ${result.skipped}`, 'INFO');
               }
             } catch (deltaErr) {
+              deltaSkipReason = deltaErr.message;
               this.cloudStatus.lastDeltaSkipReason = `${asset}: ${deltaErr.message}`;
               this.log(`[24/7 Cloud Delta Error] ${acct.userId.slice(0, 8)} ${asset}: ${deltaErr.message}`, 'WARN');
             }
           }
 
           // 2. Website Paper Desk 24/7 Cloud Execution (reconciled against live Supabase before entry)
-          if (permitsVenue(route, 'website')) {
+          // In BOTH mode, Website only enters if Delta also accepted (or already holds) the same coin
+          const canMirrorWebsite = route !== 'both' || !deltaAttempted || deltaAccepted || deltaAlreadyHas;
+          if (permitsVenue(route, 'website') && !canMirrorWebsite) {
+            this.log(`[24/7 Cloud Sync] Skipping Website ${asset} in BOTH mode (Delta skipped: ${deltaSkipReason || 'unavailable'})`, 'INFO');
+          }
+          if (permitsVenue(route, 'website') && canMirrorWebsite) {
             const trader = acct.paperTrader;
             if (trader.openPositions.length < s.maxTrades && !trader.openPositions.some(p => p.asset === asset)) {
               if (process.env.SUPABASE_SERVICE_ROLE_KEY) {

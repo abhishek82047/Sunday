@@ -2036,6 +2036,7 @@ export class App {
     if (await this.verifyAutoPilotTarget() !== venue || !this.autoPilotEnabled || this.getAutoPilotTarget() !== venue) return;
     let executedPos;
     let deltaSlots;
+    let deltaMirroredOk = venue !== 'both' || this.currentMarket !== 'Crypto';
     if (venue !== 'website' && this.currentMarket === 'Crypto') {
       try {
         const response = await window.deltaIndiaAdapter.callDaemon('/api/delta/autopilot', {
@@ -2046,10 +2047,12 @@ export class App {
           this.deltaSignalFills?.delete(asset);
           executedPos = response.order;
           deltaSlots = response.usedSlots;
+          deltaMirroredOk = true;
           this.lastDeltaCapacityReason = null;
           window.dispatchEvent(new Event('delta-position-change'));
           this.ui.showToast('Delta Auto-Pilot', asset + ' order accepted (' + response.order.id + ')', 'success');
         } else if (response.skipped) {
+          if (response.skipped === 'Existing Delta exposure') deltaMirroredOk = true;
           console.info(`[Delta Auto-Pilot] Skipped ${asset}: ${response.skipped}`);
           if (response.capacity && this.lastDeltaCapacityReason !== response.skipped) {
             this.ui.showToast('Delta Auto-Pilot', response.skipped, 'info');
@@ -2066,7 +2069,7 @@ export class App {
         this.ui.showToast('Delta Auto-Pilot', err.message, 'warning');
       }
     }
-    if (permitsVenue(venue, 'website') && (venue !== 'both' || await this.verifyAutoPilotTarget() === venue) && this.autoPilotEnabled && this.getAutoPilotTarget() === venue) {
+    if (deltaMirroredOk && permitsVenue(venue, 'website') && (venue !== 'both' || await this.verifyAutoPilotTarget() === venue) && this.autoPilotEnabled && this.getAutoPilotTarget() === venue) {
       const paperPos = await this.withPaperExecLock(async () => {
         const liveSettings = this.getAutoPilotSettings();
         if (!this.autoPilotEnabled || this.getAutoPilotTarget() !== venue) return null;
