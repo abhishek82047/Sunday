@@ -4185,13 +4185,13 @@ export class TerminalUI {
       ].join('');
     }
 
-    // Filter displayed signals
+    // Filter displayed signals (hide expired/invalidated from ALL so feed stays actionable & clean)
     let displayed = signals.filter(s => {
       if (this.signalsFilter === 'PENDING') return s.status === 'PENDING';
       if (this.signalsFilter === 'ACTIVE') return s.status === 'ACTIVE';
       if (this.signalsFilter === 'COMPLETED') return s.status === 'REVERSAL_EXIT' || s.status === 'TP_HIT' || s.status === 'SL_HIT';
       if (this.signalsFilter === 'EXPIRED') return s.status === 'EXPIRED' || s.status === 'INVALIDATED';
-      return true;
+      return s.status !== 'EXPIRED' && s.status !== 'INVALIDATED';
     });
 
     if (this.signalsAssetFilter !== 'ALL') {

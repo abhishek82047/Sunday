@@ -81,6 +81,7 @@ export class SignalEngine {
     this.signals = this.loadSignals();
     this.listeners = new Set();
     this.lastScannedPrices = new Map();
+    this.recentCooldowns = new Map();
     this.onSignalFillCallback = null;
     this.onSignalChangeCallback = null;
   }
@@ -396,6 +397,10 @@ export class SignalEngine {
 
     // 3. Cooldown Gate: Prevent rapid re-triggering on same asset
     // 30-min cooldown after failed/expired/invalidated setups, 15-min after TP/reversal exits
+    const cachedCooldownUntil = this.recentCooldowns?.get(asset) || 0;
+    if (cachedCooldownUntil > Date.now()) {
+      return null;
+    }
     const recentClosed = this.signals.find(s => {
       if (s.asset !== asset) return false;
       const isFailedOrExpired = s.status === 'SL_HIT' || s.status === 'INVALIDATED' || s.status === 'EXPIRED';
@@ -967,6 +972,39 @@ export class SignalEngine {
   getActiveCount() {
     this.checkTimeouts();
     return this.signals.filter(s => s.status === 'PENDING' || s.status === 'ACTIVE').length;
+  }
+
+  pruneStaleSignals(isLiveFn = null) {
+    this.checkTimeouts();
+    const now = Date.now();
+    const maxOrphanActiveAgeMs = 4 * 60 * 60 * 1000;
+    let removed = 0;
+
+    this.signals = this.signals.filter(s => {
+      if (s.status === 'EXPIRED' || s.status === 'INVALIDATED') {
+        const closedAt = Number(s.closedAt || s.issuedAt || now);
+        const until = closedAt + 30 * 60 * 1000;
+        if (until > now) {
+          this.recentCooldowns.set(s.asset, Math.max(this.recentCooldowns.get(s.asset) || 0, until));
+        }
+        removed++;
+        return false;
+      }
+      if (s.status === 'ACTIVE') {
+        const live = typeof isLiveFn === 'function' ? isLiveFn(s) : { web: Boolean(s.inPortfolio), delta: false };
+        const ageMs = now - Number(s.filledAt || s.issuedAt || now);
+        if (!live?.web && !live?.delta && ageMs > maxOrphanActiveAgeMs) {
+          removed++;
+          return false;
+        }
+      }
+      return true;
+    });
+
+    if (removed > 0) {
+      this.saveSignals();
+    }
+    return removed;
   }
 
   getSignalById(id) {

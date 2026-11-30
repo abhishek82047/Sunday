@@ -182,6 +182,14 @@ export class App {
         if (typeof this.ensureSignalsRealtimeSync === 'function') {
           this.ensureSignalsRealtimeSync();
         }
+        if (this.signalEngine && typeof this.signalEngine.pruneStaleSignals === 'function') {
+          const pruned = this.signalEngine.pruneStaleSignals((sig) => this.getSignalLiveVenues(sig));
+          if (pruned > 0) {
+            this.ui?.updateSignalsBadge?.(this.signalEngine.getActiveCount());
+            this.ui?.renderSignalsPage?.();
+            this.pruneExpiredCloudSignals().catch(() => { });
+          }
+        }
         if (typeof this.refreshDeltaLivePositions === 'function') {
           this.refreshDeltaLivePositions(true).catch(() => { });
         }
@@ -791,6 +799,10 @@ export class App {
       if (this.signalEngine && cloudSignals.length > 0) {
         this.signalEngine.mergeCloudSignals(cloudSignals);
         this.signalEngine.syncPortfolioStatus(this.paperTrader.openPositions);
+        if (typeof this.signalEngine.pruneStaleSignals === 'function') {
+          const pruned = this.signalEngine.pruneStaleSignals((sig) => this.getSignalLiveVenues(sig));
+          if (pruned > 0) this.pruneExpiredCloudSignals().catch(() => { });
+        }
         for (const closed of this.paperTrader.trades) {
           if (closed.exitReason === 'REVERSAL_EXIT') this.signalEngine.onPositionClosed(closed);
         }
@@ -2455,6 +2467,20 @@ export class App {
     } catch (e) {
       console.warn('[App] Supabase signal sync offline/failed:', e.message);
     }
+  }
+
+  async pruneExpiredCloudSignals() {
+    try {
+      const cfg = window.MONDAY_SUPABASE_CONFIG;
+      if (!cfg || !cfg.url || !cfg.anonKey) return;
+      await fetch(`${cfg.url}/rest/v1/paper_trades?status=in.(SIGNAL_EXPIRED,SIGNAL_INVALIDATED)`, {
+        method: 'DELETE',
+        headers: {
+          'apikey': cfg.anonKey,
+          'Authorization': `Bearer ${cfg.anonKey}`
+        }
+      });
+    } catch { }
   }
 
   ensureSignalsRealtimeSync() {
