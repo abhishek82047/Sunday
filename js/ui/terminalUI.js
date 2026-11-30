@@ -3433,9 +3433,20 @@ export class TerminalUI {
     }
   }
 
+  _sortByNewestOpen(items = []) {
+    const getMs = (p) => {
+      const raw = p?.openedAt ?? p?.created_at ?? p?.timestamp ?? 0;
+      const ms = typeof raw === 'number' ? raw : Date.parse(raw);
+      return Number.isFinite(ms) ? ms : 0;
+    };
+    return [...(items || [])].sort((a, b) => getMs(b) - getMs(a));
+  }
+
   updateOpenPositions(positions) {
-    this._lastPositions = positions || [];
-    this.renderPositionsPage(this._lastPositions);
+    const sorted = this._sortByNewestOpen(positions);
+    this._lastPositions = sorted;
+    this.renderPositionsPage(sorted);
+    positions = sorted;
 
     const container = document.getElementById('open_positions_list');
     const countBadge = document.getElementById('open_positions_count');
@@ -5283,7 +5294,7 @@ export class TerminalUI {
   }
 
   renderPositionsPage(positions = []) {
-    const list = positions || this._lastPositions || [];
+    const list = this._sortByNewestOpen(positions || this._lastPositions || []);
     const wrapper = document.getElementById('desk_positions_table_wrapper');
     const unpnlEl = document.getElementById('desk_stat_unpnl');
     const marginEl = document.getElementById('desk_stat_margin');

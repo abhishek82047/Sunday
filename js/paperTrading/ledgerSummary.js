@@ -22,7 +22,7 @@ export function buildFinancialLedger(closedTrades = [], filterMonth = 'ALL') {
       return dateKey === targetDate;
     }
     return monthKey === filterMonth;
-  });
+  }).sort((a, b) => (new Date(b.closedAt || b.openedAt || 0).getTime() || 0) - (new Date(a.closedAt || a.openedAt || 0).getTime() || 0));
 
   const totalTrades = filtered.length;
   const wins = filtered.filter(t => t.result === 'WIN' || (Number(t.pnlUSD || 0) > 0));

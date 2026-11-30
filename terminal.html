@@ -3637,7 +3637,9 @@
         if (!deltaPosContainer.childElementCount) deltaPosContainer.innerHTML = '<div style="padding:24px; text-align:center; color:#94a3b8;">Loading live Delta Exchange India positions...</div>';
         try {
           const res = await adapter.getPositions();
-          const list = (res.positions || []).filter(p => Number(p.size) !== 0);
+          const list = (res.positions || [])
+            .filter(p => Number(p.size) !== 0)
+            .sort((a, b) => (Date.parse(b.created_at || 0) || 0) - (Date.parse(a.created_at || 0) || 0));
           if (activePositionsSource !== 'delta') return;
           lastDeltaPositions = list;
           syncMarkStream(list);
