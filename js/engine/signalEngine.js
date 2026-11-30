@@ -325,12 +325,14 @@ export class SignalEngine {
       }
     }
 
-    // 3. Cooldown Gate: Prevent rapid re-triggering on same asset (15-minute cooldown since last closed signal)
-    const recentClosed = this.signals.find(s => 
-      s.asset === asset && 
-      (s.status === 'SL_HIT' || s.status === 'TP_HIT' || s.status === 'INVALIDATED') &&
-      s.closedAt && (Date.now() - s.closedAt < 15 * 60 * 1000)
-    );
+    // 3. Cooldown Gate: Prevent rapid re-triggering on same asset (15-minute cooldown since last resolved/closed signal)
+    const recentClosed = this.signals.find(s => {
+      if (s.asset !== asset) return false;
+      const isClosedStatus = s.status === 'SL_HIT' || s.status === 'TP_HIT' || s.status === 'INVALIDATED' || s.status === 'REVERSAL_EXIT';
+      if (!isClosedStatus) return false;
+      const stamp = Number(s.resolvedAt || s.closedAt || s.issuedAt || 0);
+      return stamp > 0 && (Date.now() - stamp < 15 * 60 * 1000);
+    });
     if (recentClosed) {
       return null;
     }
@@ -404,6 +406,17 @@ export class SignalEngine {
 
     // Final Guard: Verify that formatted numbers never collapse into each other
     if (entryPrice === stopLossPrice || entryPrice === takeProfitPrice || stopLossPrice === takeProfitPrice) {
+      return null;
+    }
+
+    // Prevent re-issuing virtually identical entry levels on the same asset within 60 minutes
+    const recentDuplicateSetup = this.signals.find(s =>
+      s.asset === asset &&
+      s.entryPrice > 0 &&
+      Math.abs(Number(s.entryPrice) - Number(entryPrice)) / Number(entryPrice) < 0.002 &&
+      (Date.now() - (Number(s.resolvedAt || s.closedAt || s.issuedAt) || 0) < 3600000)
+    );
+    if (recentDuplicateSetup) {
       return null;
     }
 
@@ -750,8 +763,8 @@ export class SignalEngine {
         if (!candles || candles.length === 0) return;
 
         const isLong = (sig.direction || 'LONG').toUpperCase() === 'LONG';
-        const startTime = sig.issuedAt || (Date.now() - 86400000);
-        const relevantCandles = candles.filter(c => c.time >= (startTime - 60000));
+        const startTime = Number(sig.filledAt || sig.issuedAt) || (Date.now() - 86400000);
+        const relevantCandles = candles.filter(c => c.time > startTime);
 
         for (const candle of relevantCandles) {
           // If still PENDING, check if candle touched limit entry
@@ -772,6 +785,7 @@ export class SignalEngine {
               if (slHit) {
                 sig.status = 'SL_HIT';
                 sig.closedAt = candle.time;
+                sig.resolvedAt = Date.now();
                 sig.realizedR = -1.0;
                 sig.inPortfolio = false;
                 hasChanged = true;
@@ -786,6 +800,7 @@ export class SignalEngine {
               if (tpHit) {
                 sig.status = 'TP_HIT';
                 sig.closedAt = candle.time;
+                sig.resolvedAt = Date.now();
                 sig.realizedR = sig.riskReward || 2.0;
                 sig.inPortfolio = false;
                 hasChanged = true;

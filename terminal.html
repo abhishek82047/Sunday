@@ -2654,9 +2654,12 @@
 
           <!-- Section 4: Delta Exchange India (Per-User Isolated API & Settings) -->
           <div class="settings-card" id="delta_india_settings_card">
-            <div class="settings-card-header" style="display:flex; justify-content:space-between; align-items:center; gap:12px;">
+            <div class="settings-card-header" style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
               <span class="settings-card-title"><i class="ph ph-plugs-connected"></i> Delta Exchange India (Per-User API)</span>
-              <span id="delta_user_badge" style="font-size:0.75rem; padding:3px 10px; border-radius:999px; background:rgba(99,102,241,0.15); color:#a5b4fc;">Checking login...</span>
+              <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                <span id="cloud_24x7_status_pill" style="font-size:0.72rem; padding:3px 10px; border-radius:999px; background:rgba(148,163,184,0.14); color:#cbd5e1;">Checking 24×7 cloud...</span>
+                <span id="delta_user_badge" style="font-size:0.75rem; padding:3px 10px; border-radius:999px; background:rgba(99,102,241,0.15); color:#a5b4fc;">Checking login...</span>
+              </div>
             </div>
             <div class="settings-field-row">
               <div class="settings-field-label-group">
@@ -3487,7 +3490,31 @@
       }, 400);
 
       // 3. Per-User Delta API Settings Load & Save (Auto-Pilot state is authoritatively synced by App)
+      const refreshCloud24x7Badge = async () => {
+        const pill = document.getElementById('cloud_24x7_status_pill');
+        if (!pill) return;
+        try {
+          const res = await fetch(`${adapter.daemonUrl}/`, { cache: 'no-store' });
+          const info = await res.json();
+          const c = info?.cloud24x7;
+          if (c?.serviceRoleConfigured) {
+            pill.textContent = `🟢 24×7 Cloud Active (${c.activeDeltaAccounts || 0} Delta • ${c.activeWebsiteAccounts || 0} Web)`;
+            pill.style.background = 'rgba(16,185,129,0.18)';
+            pill.style.color = '#34d399';
+          } else {
+            pill.textContent = '🟡 24×7 Cloud Needs SUPABASE_SERVICE_ROLE_KEY on Render';
+            pill.style.background = 'rgba(245,158,11,0.18)';
+            pill.style.color = '#fbbf24';
+          }
+        } catch {
+          pill.textContent = '🔴 Render Cloud Unreachable';
+          pill.style.background = 'rgba(239,68,68,0.18)';
+          pill.style.color = '#f87171';
+        }
+      };
+
       const loadUserSettings = async () => {
+        refreshCloud24x7Badge();
         try {
           const { user, settings } = await adapter.loadSettings();
           if (badge) badge.textContent = user.email || 'Signed In';

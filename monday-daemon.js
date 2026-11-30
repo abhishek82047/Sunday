@@ -12,12 +12,13 @@
  * 7. Real-Time Supabase Cloud Sync + 60s Keep-Alive Heartbeat
  */
 
-import { ReversalMonitor } from './js/paperTrading/reversalMonitor.js';
+import { ReversalMonitor, reversalConfirmation } from './js/paperTrading/reversalMonitor.js';
 import fs from 'fs';
 import path from 'path';
 import http from 'http';
 import https from 'https';
 import crypto from 'crypto';
+import { pathToFileURL } from 'node:url';
 import { positionTargets } from './js/adapters/deltaPositionTargets.js';
 import { readTarget, permitsVenue } from './js/engine/autoPilotTarget.js';
 import { DeltaEntries } from './js/adapters/deltaEntries.js';
@@ -77,22 +78,35 @@ class MondayAutoPilotDaemon {
     this.paperTrader = new PaperTrader(2000.0, 'guest_autopilot');
     this.derivativesEngine = new DerivativesEngine();
 
-    // High-liquidity multi-asset universe (Synced with Alpha Radar)
+    // High-liquidity multi-asset universe (Coinbase USD + Delta Exchange perpetuals)
     this.candidateAssets = [
-      'BTC', 'ETH', 'SOL', 'AVAX', 'LINK',
-      'DOGE', 'NEAR', 'SUI', 'XRP', 'ADA',
-      'DOT', 'INJ', 'OP', 'STRK', 'LTC', 'UNI'
+      'BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'ADA', 'AVAX', 'SUI', 'NEAR', 'LINK',
+      'BNB', 'INJ', 'OP', 'DOT', 'LTC', 'BCH', 'APT', 'UNI', 'FIL', 'AAVE',
+      'ATOM', 'XLM', 'TIA', 'ARB', 'STRK', 'ZEC'
     ];
 
     this.livePrices = {};
     this.candleCache = {};
+    this.candleFetchedAt = {};
     this.cooldowns = new Map();
     this.exhaustedSetups = new Map();
     this.activeRadarSignals = [];
+    this.cloudAccounts = new Map();
+    this.deltaCheckedBuckets = new Map();
+    this.deltaEntryBars = new Map();
+    this.cloudStatus = {
+      serviceRoleConfigured: Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY),
+      activeWebsiteAccounts: 0,
+      activeDeltaAccounts: 0,
+      lastAccountSyncAt: null,
+      lastCloudExecutionAt: null,
+      lastDeltaSkipReason: null,
+      lastReversalCutAt: null
+    };
     this.ws = null;
     this.isWsConnected = false;
     this.isScanning = false;
-    this.scanIntervalMs = 8000; // 8 seconds strategy scan
+    this.scanIntervalMs = 15000; // 15 seconds strategy scan across 26 pairs
     this.heartbeatIntervalMs = 60000; // 60 seconds keep-alive
     this.settingsSyncIntervalMs = 30000; // 30 seconds dynamic cloud settings sync
     this.cachedSettings = null;
@@ -115,13 +129,83 @@ class MondayAutoPilotDaemon {
     return num.toFixed(8);
   }
 
+  getSupabaseKey(useServiceRole = true) {
+    return (useServiceRole && process.env.SUPABASE_SERVICE_ROLE_KEY)
+      ? process.env.SUPABASE_SERVICE_ROLE_KEY
+      : SUPABASE_KEY;
+  }
+
+  getSupabaseHeaders(useServiceRole = true) {
+    const key = this.getSupabaseKey(useServiceRole);
+    return {
+      'apikey': key,
+      'Authorization': `Bearer ${key}`
+    };
+  }
+
+  normalizeSettings(raw = {}, fallback = {}) {
+    const src = { ...fallback, ...raw };
+    return {
+      autoPilotTarget: src.autoPilotTarget || 'website',
+      marginUSD: Math.max(0.1, Math.min(10000, parseFloat(src.marginUSD) || 20)),
+      leverage: Math.max(1, Math.min(200, parseInt(src.leverage, 10) || 20)),
+      maxTrades: Math.max(1, Math.min(100, parseInt(src.maxTrades, 10) || 5)),
+      minConfluence: Math.max(50, Math.min(95, parseInt(src.minConfluence, 10) || 75)),
+      minRR: Math.max(1.5, Math.min(5.0, parseFloat(src.minRR) || 2.0)),
+      eventShieldEnabled: src.eventShieldEnabled !== false,
+      autoPilotEnabled: src.autoPilotEnabled !== false
+    };
+  }
+
+  getAccountCooldown(userId, asset, direction) {
+    const dir = (direction || 'LONG').toUpperCase();
+    const scoped = this.cooldowns.get(`${userId}:${asset}_${dir}`);
+    if (scoped && Date.now() < scoped) return true;
+    const legacy = this.cooldowns.get(asset);
+    return Boolean(legacy && Date.now() < legacy);
+  }
+
+  setAccountCooldown(userId, asset, direction, durationMs = 180000) {
+    const dir = (direction || 'LONG').toUpperCase();
+    const until = Date.now() + durationMs;
+    this.cooldowns.set(`${userId}:${asset}_${dir}`, until);
+    this.cooldowns.set(asset, until);
+  }
+
+  isAccountSetupExhausted(userId, asset, direction, entry, target) {
+    const entryStr = this.formatDynamicPrice(entry);
+    const targetStr = this.formatDynamicPrice(target);
+    const key = `${userId}_${asset}_${(direction || 'LONG').toUpperCase()}_${entryStr}_${targetStr}`;
+    const expiry = this.exhaustedSetups.get(key) || this.exhaustedSetups.get(`${asset}_${(direction || 'LONG').toUpperCase()}_${entryStr}_${targetStr}`);
+    return Boolean(expiry && Date.now() < expiry);
+  }
+
+  markAccountSetupExhausted(userId, asset, direction, entry, target, durationMs = 1800000) {
+    const entryStr = this.formatDynamicPrice(entry);
+    const targetStr = this.formatDynamicPrice(target);
+    const key = `${userId}_${asset}_${(direction || 'LONG').toUpperCase()}_${entryStr}_${targetStr}`;
+    this.exhaustedSetups.set(key, Date.now() + durationMs);
+  }
+
+  getActiveTraders() {
+    const list = [];
+    const seen = new Set();
+    const primaryUid = this.paperTrader.userId || 'guest_autopilot';
+    list.push({ userId: primaryUid, trader: this.paperTrader });
+    seen.add(primaryUid);
+    for (const acct of this.cloudAccounts.values()) {
+      if (acct.paperTrader && !seen.has(acct.userId)) {
+        list.push({ userId: acct.userId, trader: acct.paperTrader });
+        seen.add(acct.userId);
+      }
+    }
+    return list;
+  }
+
   async syncSettingsFromSupabase() {
     try {
       const res = await fetch(`${SUPABASE_URL}/rest/v1/paper_trades?id=eq.CONFIG_AUTOPILOT_GUEST&select=*`, {
-        headers: {
-          'apikey': SUPABASE_KEY,
-          'Authorization': `Bearer ${SUPABASE_KEY}`
-        }
+        headers: this.getSupabaseHeaders(true)
       });
       if (res.ok) {
         const rows = await res.json();
@@ -132,22 +216,21 @@ class MondayAutoPilotDaemon {
             try { parsed = JSON.parse(row.strategy); } catch(e) {}
           }
           const s = { ...parsed, ...parsed?.autopilotSettings };
-          const synced = {
+          const synced = this.normalizeSettings({
             autoPilotTarget: s.autoPilotTarget || 'website',
-            marginUSD: Math.max(0.1, Math.min(10000, parseFloat(s.marginUSD || row.risk_usd) || 100)),
-            leverage: Math.max(1, Math.min(200, parseInt(s.leverage || row.reward_usd, 10) || 20)),
-            maxTrades: Math.max(1, Math.min(100, parseInt(s.maxTrades || row.position_size, 10) || 5)),
-            minConfluence: Math.max(50, Math.min(95, parseInt(s.minConfluence, 10) || 75)),
-            minRR: Math.max(1.5, Math.min(5.0, parseFloat(s.minRR || row.rr_ratio) || 2.0)),
+            marginUSD: s.marginUSD || row.risk_usd || 100,
+            leverage: s.leverage || row.reward_usd || 20,
+            maxTrades: s.maxTrades || row.position_size || 5,
+            minConfluence: s.minConfluence || 75,
+            minRR: s.minRR || row.rr_ratio || 2.0,
             eventShieldEnabled: s.eventShieldEnabled !== false,
             autoPilotEnabled: s.autoPilotEnabled !== false
-          };
+          });
           this.cachedSettings = synced;
           this.autoPilotEnabled = synced.autoPilotEnabled;
           globalThis.localStorage.setItem('monday_autopilot_settings', JSON.stringify(synced));
           this.log(`⚙️ [Cloud Settings Synced] AutoPilot: ${synced.autoPilotEnabled ? 'ON' : 'OFF'} | MaxTrades: ${synced.maxTrades} | Margin: $${synced.marginUSD} | Lev: ${synced.leverage}x | MinRR: 1:${synced.minRR} | Shield: ${synced.eventShieldEnabled ? 'ON' : 'OFF'}`);
 
-          // Dynamically scope daemon to authenticated Google user when available
           const activeUid = s.userId || s.autopilotSettings?.userId || row.user_id;
           if (activeUid && activeUid !== 'guest_autopilot' && this.paperTrader.userId !== activeUid) {
             this.paperTrader.setUser(activeUid);
@@ -155,9 +238,186 @@ class MondayAutoPilotDaemon {
           }
         }
       }
+      await this.syncCloudAccounts();
     } catch (err) {
       this.log(`Settings sync warning: ${err.message}`, 'WARN');
     }
+  }
+
+  async syncCloudAccounts() {
+    const hasServiceRole = Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY);
+    this.cloudStatus.serviceRoleConfigured = hasServiceRole;
+    this.cloudStatus.lastAccountSyncAt = new Date().toISOString();
+
+    if (!hasServiceRole) {
+      // Without service role key, only guest_autopilot destination can be verified cleanly under RLS.
+      try {
+        const guestTarget = await readTarget(SUPABASE_URL, this.getSupabaseHeaders(false), 'guest_autopilot');
+        const guestSettings = this.getAutoPilotSettings();
+        const guestEnabled = this.autoPilotEnabled !== false && guestSettings.autoPilotEnabled !== false;
+        if (guestEnabled && permitsVenue(guestTarget, 'website')) {
+          this.cloudAccounts.set('guest_autopilot', {
+            userId: 'guest_autopilot',
+            enabled: true,
+            route: guestTarget,
+            settings: guestSettings,
+            deltaApiKey: '',
+            deltaApiSecret: '',
+            paperTrader: this.paperTrader.userId === 'guest_autopilot'
+              ? this.paperTrader
+              : (this.cloudAccounts.get('guest_autopilot')?.paperTrader || new PaperTrader(2000, 'guest_autopilot'))
+          });
+        } else {
+          this.cloudAccounts.delete('guest_autopilot');
+        }
+      } catch {}
+      this.cloudStatus.activeWebsiteAccounts = Array.from(this.cloudAccounts.values()).filter(a => a.enabled && permitsVenue(a.route, 'website')).length;
+      this.cloudStatus.activeDeltaAccounts = 0;
+      return;
+    }
+
+    try {
+      const headers = this.getSupabaseHeaders(true);
+      const [userSettingsRes, prefRowsRes] = await Promise.all([
+        fetch(`${SUPABASE_URL}/rest/v1/user_settings?select=*`, { headers, cache: 'no-store' }),
+        fetch(`${SUPABASE_URL}/rest/v1/paper_trades?select=id,user_id,strategy,risk_usd,reward_usd,rr_ratio,position_size&or=(id.like.AP_TARGET_*,id.like.AP_PREF_*,id.like.CONFIG_*)`, { headers, cache: 'no-store' })
+      ]);
+      if (!prefRowsRes.ok) return;
+
+      const userSettingsList = userSettingsRes.ok ? await userSettingsRes.json() : [];
+      const prefRows = await prefRowsRes.json();
+
+      const usByUid = new Map((Array.isArray(userSettingsList) ? userSettingsList : []).map(r => [r.user_id, r]));
+      const prefsByUid = new Map();
+      const ensurePref = uid => {
+        if (!prefsByUid.has(uid)) prefsByUid.set(uid, {});
+        return prefsByUid.get(uid);
+      };
+
+      for (const row of (Array.isArray(prefRows) ? prefRows : [])) {
+        let val = row.strategy;
+        try { val = JSON.parse(row.strategy); } catch {}
+        if (row.id.startsWith('AP_TARGET_')) {
+          ensurePref(row.id.slice('AP_TARGET_'.length)).target = row.strategy;
+        } else if (row.id.startsWith('AP_PREF_enabled_')) {
+          ensurePref(row.id.slice('AP_PREF_enabled_'.length)).enabled = typeof val === 'boolean' ? val : (val === 'true');
+        } else if (row.id.startsWith('AP_PREF_risk_')) {
+          ensurePref(row.id.slice('AP_PREF_risk_'.length)).risk = (val && typeof val === 'object') ? val : null;
+        } else if (row.id.startsWith('CONFIG_AUTOPILOT_')) {
+          const uid = row.id === 'CONFIG_AUTOPILOT_GUEST' ? 'guest_autopilot' : row.id.slice('CONFIG_AUTOPILOT_'.length);
+          ensurePref(uid).config = (val && typeof val === 'object') ? val : null;
+        }
+      }
+
+      const allUids = new Set([...usByUid.keys(), ...prefsByUid.keys()]);
+      const nextActiveUids = new Set();
+
+      for (const uid of allUids) {
+        if (!uid) continue;
+        const us = usByUid.get(uid) || {};
+        const p = prefsByUid.get(uid) || {};
+        const cfg = p.config || {};
+        const enabled = typeof p.enabled === 'boolean'
+          ? p.enabled
+          : (typeof cfg.autoPilotEnabled === 'boolean' ? cfg.autoPilotEnabled : Boolean(us.autopilot_enabled));
+        const route = p.target || cfg.autoPilotTarget || us.autopilot_target || null;
+        if (!enabled || !route || (!permitsVenue(route, 'website') && !permitsVenue(route, 'delta'))) continue;
+
+        // Inherit guest config ONLY if this user's own config wasn't populated yet
+        const guestFallback = prefsByUid.get('guest_autopilot')?.config;
+        const ownerGuestCfg = (guestFallback && guestFallback.userId === uid) ? guestFallback.autopilotSettings : null;
+        const usRisk = {
+          leverage: us.default_leverage || undefined,
+          maxTrades: us.max_trades || undefined,
+          minConfluence: us.min_confluence || undefined,
+          minRR: us.min_rr || undefined,
+          eventShieldEnabled: typeof us.news_shield_enabled === 'boolean' ? us.news_shield_enabled : undefined
+        };
+        const mergedSettings = this.normalizeSettings(
+          { ...usRisk, ...(ownerGuestCfg || {}), ...(cfg.autopilotSettings || {}), ...(p.risk || {}), autoPilotTarget: route, autoPilotEnabled: enabled },
+          this.cachedSettings || {}
+        );
+
+        const existingAcct = this.cloudAccounts.get(uid);
+        let trader = existingAcct?.paperTrader;
+        if (!trader) {
+          trader = (uid === this.paperTrader.userId) ? this.paperTrader : new PaperTrader(2000, uid);
+        }
+
+        const acct = {
+          userId: uid,
+          enabled: true,
+          route,
+          settings: mergedSettings,
+          deltaApiKey: (us.delta_api_key || '').trim(),
+          deltaApiSecret: (us.delta_api_secret || '').trim(),
+          paperTrader: trader
+        };
+        this.cloudAccounts.set(uid, acct);
+        nextActiveUids.add(uid);
+
+        if (permitsVenue(route, 'website')) {
+          await this.reconcileAccountPositions(acct);
+        }
+      }
+
+      for (const uid of Array.from(this.cloudAccounts.keys())) {
+        if (!nextActiveUids.has(uid)) {
+          this.cloudAccounts.delete(uid);
+        }
+      }
+
+      this.cloudStatus.activeWebsiteAccounts = Array.from(this.cloudAccounts.values()).filter(a => permitsVenue(a.route, 'website')).length;
+      this.cloudStatus.activeDeltaAccounts = Array.from(this.cloudAccounts.values()).filter(a => permitsVenue(a.route, 'delta') && a.deltaApiKey && a.deltaApiSecret).length;
+    } catch (err) {
+      this.log(`Cloud account sync warning: ${err.message}`, 'WARN');
+    }
+  }
+
+  async reconcileAccountPositions(acct) {
+    try {
+      const headers = this.getSupabaseHeaders(true);
+      const res = await fetch(
+        `${SUPABASE_URL}/rest/v1/paper_trades?user_id=eq.${encodeURIComponent(acct.userId)}&status=in.(OPEN,CLOSED)&order=created_at.desc&limit=200`,
+        { headers, cache: 'no-store' }
+      );
+      if (!res.ok) return;
+      const rows = await res.json();
+      if (!Array.isArray(rows)) return;
+
+      const openRows = rows.filter(t => t.status === 'OPEN');
+      const closedRows = rows.filter(t => t.status === 'CLOSED');
+      const totalRealized = closedRows.reduce((sum, t) => sum + (Number(t.pnl_usd) || 0), 0);
+      acct.paperTrader.balance = +(2000 + totalRealized).toFixed(2);
+      acct.paperTrader.openPositions = openRows.map(ct => {
+        let meta = {};
+        if (ct.strategy) {
+          try { meta = JSON.parse(ct.strategy); } catch {}
+        }
+        return {
+          id: ct.id,
+          market: ct.market || 'Crypto',
+          asset: ct.asset,
+          direction: ct.direction,
+          entry: Number(ct.entry_price),
+          stopLoss: Number(ct.stop_loss),
+          target: Number(ct.target_price),
+          positionSize: Number(ct.position_size || 0),
+          riskUSD: Number(ct.risk_usd || 20),
+          rewardUSD: Number(ct.reward_usd || 60),
+          rrRatio: Number(ct.rr_ratio || 3.0),
+          leverage: Number(meta?.leverage) || 20,
+          marginUSD: Number(meta?.marginUSD) > 0 ? Number(meta.marginUSD) : Number(ct.risk_usd || 20),
+          notionalUSD: +(Number(ct.entry_price) * Number(ct.position_size || 0)).toFixed(2),
+          status: 'OPEN',
+          currentPrice: this.livePrices[ct.asset] || Number(ct.entry_price),
+          openedAt: Number(meta?.openedAt) || new Date(ct.created_at).getTime()
+        };
+      });
+      if (typeof acct.paperTrader.save === 'function' && acct.paperTrader === this.paperTrader) {
+        acct.paperTrader.save();
+      }
+    } catch {}
   }
 
   getAutoPilotSettings() {
@@ -264,10 +524,7 @@ class MondayAutoPilotDaemon {
   async fetchRadarSignals() {
     try {
       const res = await fetch(`${SUPABASE_URL}/rest/v1/paper_trades?select=*&status=like.SIGNAL_*&order=created_at.desc&limit=50`, {
-        headers: {
-          'apikey': SUPABASE_KEY,
-          'Authorization': `Bearer ${SUPABASE_KEY}`
-        }
+        headers: this.getSupabaseHeaders(true)
       });
       if (res.ok) {
         this.activeRadarSignals = await res.json();
@@ -310,11 +567,21 @@ class MondayAutoPilotDaemon {
           updated.push(sig);
           this.log(`🎯 [RADAR LIMIT FILLED] ${sig.asset} ${sig.direction} Limit Order filled at $${currentPrice}!`, 'SIGNAL');
 
-          // ⚡ UNIFIED AUTO-PILOT EXECUTION:
-          // When a genuine institutional Radar limit order is touched & triggered by the market,
-          // immediately execute that exact setup on the Auto-Pilot desk!
+          // ⚡ UNIFIED 24/7 CLOUD EXECUTION (Website + Delta India across all active accounts)
           try {
-            await this.executeSignalFillTrade(sig, currentPrice);
+            await this.executeCloudAccounts({
+              asset: sig.asset,
+              direction: sig.direction || 'LONG',
+              entry: entryP,
+              stopLoss: slP,
+              target: tpP,
+              rrRatio: Number(sig.rr_ratio) || 2.5,
+              confluenceScore: Number(meta.confluenceScore) || 85,
+              confluenceGrade: meta.confluenceGrade || 'GRADE A',
+              reasoning: meta.rationale || ['Grade A Institutional Confluence', 'Limit Triggered'],
+              currentPrice,
+              fromSignal: true
+            });
           } catch (execErr) {
             this.log(`Auto-Pilot execution error on signal fill: ${execErr.message}`, 'WARN');
           }
@@ -347,19 +614,25 @@ class MondayAutoPilotDaemon {
           updated.push(sig);
           this.log(`🛑 [RADAR STOPPED OUT] ${sig.asset} ${sig.direction} hit stop loss (-1.0R).`, 'SETTLED');
         } else {
-          // ⚡ AUTOPILOT ACTIVE SIGNAL ADOPTION:
-          // If Auto-Pilot is enabled and the desk holds 0 positions for this active tradeable signal,
-          // verify that live price is still healthy between SL and TP, and execute the desk position!
-          const settings = this.getAutoPilotSettings();
-          const alreadyOpen = this.paperTrader.openPositions.some(p => p.asset === sig.asset);
-          if (!alreadyOpen && this.paperTrader.openPositions.length < settings.maxTrades && this.autoPilotEnabled !== false && settings.autoPilotEnabled !== false) {
-            const isInsideLevels = isLong ? (currentPrice > slP && currentPrice < tpP) : (currentPrice < slP && currentPrice > tpP);
-            const targetDistance = Math.abs(tpP - entryP);
-            const currentDistance = isLong ? (currentPrice - entryP) : (entryP - currentPrice);
-            const progressRatio = targetDistance > 0 ? (currentDistance / targetDistance) : 0;
-            if (isInsideLevels && progressRatio < 0.50) {
-              await this.executeSignalFillTrade(sig, currentPrice);
-            }
+          // ⚡ 24/7 ACTIVE SIGNAL ADOPTION (Website + Delta India)
+          const isInsideLevels = isLong ? (currentPrice > slP && currentPrice < tpP) : (currentPrice < slP && currentPrice > tpP);
+          const targetDistance = Math.abs(tpP - entryP);
+          const currentDistance = isLong ? (currentPrice - entryP) : (entryP - currentPrice);
+          const progressRatio = targetDistance > 0 ? (currentDistance / targetDistance) : 0;
+          if (isInsideLevels && progressRatio < 0.35 && this.cloudAccounts.size > 0) {
+            await this.executeCloudAccounts({
+              asset: sig.asset,
+              direction: sig.direction || 'LONG',
+              entry: entryP,
+              stopLoss: slP,
+              target: tpP,
+              rrRatio: Number(sig.rr_ratio) || 2.5,
+              confluenceScore: Number(meta.confluenceScore) || 85,
+              confluenceGrade: meta.confluenceGrade || 'GRADE A',
+              reasoning: meta.rationale || ['Grade A Institutional Confluence', 'Active Radar Adoption'],
+              currentPrice,
+              fromSignal: true
+            });
           }
         }
       }
@@ -375,8 +648,7 @@ class MondayAutoPilotDaemon {
       const res = await fetch(`${SUPABASE_URL}/rest/v1/paper_trades`, {
         method: 'POST',
         headers: {
-          'apikey': SUPABASE_KEY,
-          'Authorization': `Bearer ${SUPABASE_KEY}`,
+          ...this.getSupabaseHeaders(true),
           'Content-Type': 'application/json',
           'Prefer': 'resolution=merge-duplicates'
         },
@@ -394,11 +666,8 @@ class MondayAutoPilotDaemon {
   async hydrateFromSupabase() {
     try {
       const targetUid = this.paperTrader.userId || 'guest_autopilot';
-      const res = await fetch(`${SUPABASE_URL}/rest/v1/paper_trades?user_id=eq.${targetUid}&order=created_at.desc`, {
-        headers: {
-          'apikey': SUPABASE_KEY,
-          'Authorization': `Bearer ${SUPABASE_KEY}`
-        }
+      const res = await fetch(`${SUPABASE_URL}/rest/v1/paper_trades?user_id=eq.${encodeURIComponent(targetUid)}&order=created_at.desc`, {
+        headers: this.getSupabaseHeaders(true)
       });
       if (res.ok) {
         const cloudTrades = await res.json();
@@ -485,77 +754,51 @@ class MondayAutoPilotDaemon {
   }
 
   checkInstantPositionHit(asset, currentPrice) {
-    const openPositions = this.paperTrader.openPositions;
-    if (!openPositions || openPositions.length === 0) return;
+    for (const { userId, trader } of this.getActiveTraders()) {
+      const openPositions = trader.openPositions;
+      if (!openPositions || openPositions.length === 0) continue;
 
-    for (let i = openPositions.length - 1; i >= 0; i--) {
-      const pos = openPositions[i];
-      if (pos.asset !== asset) continue;
+      for (let i = openPositions.length - 1; i >= 0; i--) {
+        const pos = openPositions[i];
+        if (pos.asset !== asset) continue;
 
-      pos.currentPrice = currentPrice;
-      const isLong = (pos.direction || 'LONG').toUpperCase() === 'LONG';
+        pos.currentPrice = currentPrice;
+        const isLong = (pos.direction || 'LONG').toUpperCase() === 'LONG';
 
-      let hitLiquidation = false;
-      if (pos.liquidationPrice && pos.liquidationPrice > 0) {
-        hitLiquidation = isLong ? (currentPrice <= pos.liquidationPrice) : (currentPrice >= pos.liquidationPrice);
-      }
-      const hitTarget = isLong ? (currentPrice >= pos.target) : (currentPrice <= pos.target);
-      const hitStop = isLong ? (currentPrice <= pos.stopLoss) : (currentPrice >= pos.stopLoss);
-
-      if (hitLiquidation) {
-        const closed = this.paperTrader.closePosition(pos.id, 'LIQUIDATED', pos.liquidationPrice);
-        if (closed) {
-          const pnl = Number(closed.pnlUSD || 0);
-          this.log(`⚠️ [INSTANT LIQUIDATION HIT] ${pos.asset} ${pos.direction} at $${pos.liquidationPrice} | Margin Loss: -$${Math.abs(pnl).toFixed(2)}`, 'LIQUIDATED');
-          this.syncTradeToSupabase({
-            ...pos,
-            status: 'CLOSED',
-            result: 'LIQUIDATED',
-            exitPrice: pos.liquidationPrice,
-            pnlUSD: pnl,
-            rMultiple: -1.0
-          });
+        let hitLiquidation = false;
+        if (pos.liquidationPrice && pos.liquidationPrice > 0) {
+          hitLiquidation = isLong ? (currentPrice <= pos.liquidationPrice) : (currentPrice >= pos.liquidationPrice);
         }
-      } else if (hitTarget) {
-        const closed = this.paperTrader.closePosition(pos.id, 'WIN', pos.target);
-        if (closed) {
-          const pnl = Number(closed.pnlUSD || 0);
-          this.log(`🎯 [INSTANT SUB-SECOND TP HIT] ${pos.asset} ${pos.direction} at $${pos.target} | Net PnL: +$${pnl.toFixed(2)} (+${closed.rMultiple || 3.0}R)`, 'SETTLED');
-          this.syncTradeToSupabase({
-            ...pos,
-            status: 'CLOSED',
-            result: 'WIN',
-            exitPrice: pos.target,
-            pnlUSD: pnl,
-            rMultiple: closed.rMultiple || 3.0
-          });
+        const hitTarget = isLong ? (currentPrice >= pos.target) : (currentPrice <= pos.target);
+        const hitStop = isLong ? (currentPrice <= pos.stopLoss) : (currentPrice >= pos.stopLoss);
+
+        if (hitLiquidation) {
+          const closed = trader.closePosition(pos.id, 'LIQUIDATED', pos.liquidationPrice);
+          if (closed) {
+            const pnl = Number(closed.pnlUSD || 0);
+            this.log(`⚠️ [INSTANT LIQUIDATION HIT] ${userId.slice(0, 8)} ${pos.asset} ${pos.direction} at $${pos.liquidationPrice} | Margin Loss: -$${Math.abs(pnl).toFixed(2)}`, 'LIQUIDATED');
+            this.syncTradeToSupabase({ ...pos, ...closed, status: 'CLOSED', result: 'LIQUIDATED', exitPrice: pos.liquidationPrice, pnlUSD: pnl, rMultiple: -1.0 }, userId);
+          }
+        } else if (hitTarget) {
+          const closed = trader.closePosition(pos.id, 'WIN', pos.target);
+          if (closed) {
+            const pnl = Number(closed.pnlUSD || 0);
+            this.log(`🎯 [INSTANT SUB-SECOND TP HIT] ${userId.slice(0, 8)} ${pos.asset} ${pos.direction} at $${pos.target} | Net PnL: +$${pnl.toFixed(2)} (+${closed.rMultiple || 3.0}R)`, 'SETTLED');
+            this.syncTradeToSupabase({ ...pos, ...closed, status: 'CLOSED', result: 'WIN', exitPrice: pos.target, pnlUSD: pnl, rMultiple: closed.rMultiple || 3.0 }, userId);
+          }
+          this.cooldowns.delete(pos.asset);
+          this.cooldowns.delete(`${userId}:${pos.asset}_${(pos.direction || 'LONG').toUpperCase()}`);
+          this.markAccountSetupExhausted(userId, pos.asset, pos.direction, pos.entry, pos.target);
+        } else if (hitStop) {
+          const closed = trader.closePosition(pos.id, 'LOSS', pos.stopLoss);
+          if (closed) {
+            const pnl = Number(closed.pnlUSD || 0);
+            this.log(`🛑 [INSTANT SUB-SECOND SL HIT] ${userId.slice(0, 8)} ${pos.asset} ${pos.direction} at $${pos.stopLoss} | Net PnL: -$${Math.abs(pnl).toFixed(2)} (${closed.rMultiple || -1.0}R)`, 'SETTLED');
+            this.syncTradeToSupabase({ ...pos, ...closed, status: 'CLOSED', result: 'LOSS', exitPrice: pos.stopLoss, pnlUSD: pnl, rMultiple: closed.rMultiple || -1.0 }, userId);
+          }
+          this.setAccountCooldown(userId, pos.asset, pos.direction, 180000);
+          this.markAccountSetupExhausted(userId, pos.asset, pos.direction, pos.entry, pos.target);
         }
-        // WIN: 0 Cooldown — allow immediate continuation if fresh setup forms
-        this.cooldowns.delete(pos.asset);
-        const entryStr = this.formatDynamicPrice(pos.entry);
-        const targetStr = this.formatDynamicPrice(pos.target);
-        const setupKey = `${pos.asset}_${pos.direction}_${entryStr}_${targetStr}`;
-        this.exhaustedSetups.set(setupKey, Date.now() + 1800000);
-      } else if (hitStop) {
-        const closed = this.paperTrader.closePosition(pos.id, 'LOSS', pos.stopLoss);
-        if (closed) {
-          const pnl = Number(closed.pnlUSD || 0);
-          this.log(`🛑 [INSTANT SUB-SECOND SL HIT] ${pos.asset} ${pos.direction} at $${pos.stopLoss} | Net PnL: -$${Math.abs(pnl).toFixed(2)} (${closed.rMultiple || -1.0}R)`, 'SETTLED');
-          this.syncTradeToSupabase({
-            ...pos,
-            status: 'CLOSED',
-            result: 'LOSS',
-            exitPrice: pos.stopLoss,
-            pnlUSD: pnl,
-            rMultiple: closed.rMultiple || -1.0
-          });
-        }
-        // LOSS: Refined 3-minute structural pause (falling knife / revenge trading protection)
-        this.cooldowns.set(pos.asset, Date.now() + 180000);
-        const entryStr = this.formatDynamicPrice(pos.entry);
-        const targetStr = this.formatDynamicPrice(pos.target);
-        const setupKey = `${pos.asset}_${pos.direction}_${entryStr}_${targetStr}`;
-        this.exhaustedSetups.set(setupKey, Date.now() + 1800000);
       }
     }
   }
@@ -566,14 +809,19 @@ class MondayAutoPilotDaemon {
    * to exit at Take-Profit or Stop-Loss even during WebSocket reconnects or dropped ticks.
    */
   async runPositionWatchdog() {
-    const openPositions = this.paperTrader.openPositions;
-    if (!openPositions || openPositions.length === 0) return;
+    const assetsToCheck = new Set();
+    for (const { trader } of this.getActiveTraders()) {
+      for (const pos of (trader.openPositions || [])) {
+        if (pos.asset) assetsToCheck.add(pos.asset);
+      }
+    }
+    if (assetsToCheck.size === 0) return;
 
-    for (const pos of openPositions) {
+    for (const asset of assetsToCheck) {
       try {
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 3500);
-        const res = await fetch(`https://api.exchange.coinbase.com/products/${pos.asset}-USD/ticker`, {
+        const res = await fetch(`https://api.exchange.coinbase.com/products/${asset}-USD/ticker`, {
           headers: { 'User-Agent': 'Monday-Daemon/4.7' },
           signal: controller.signal
         });
@@ -582,8 +830,8 @@ class MondayAutoPilotDaemon {
           const data = await res.json();
           const p = parseFloat(data.price);
           if (!isNaN(p) && p > 0) {
-            this.livePrices[pos.asset] = p;
-            this.checkInstantPositionHit(pos.asset, p);
+            this.livePrices[asset] = p;
+            this.checkInstantPositionHit(asset, p);
           }
         }
       } catch (e) {
@@ -593,15 +841,26 @@ class MondayAutoPilotDaemon {
   }
 
   async fetchCandles(asset, granularity = 300) {
+    const cacheKey = `${asset}_${granularity}`;
+    const ttlMs = granularity === 3600 ? 90000 : 20000;
+    const cached = this.candleCache[cacheKey];
+    const lastFetched = this.candleFetchedAt[cacheKey] || 0;
+    if (Array.isArray(cached) && cached.length >= 10 && (Date.now() - lastFetched < ttlMs)) {
+      return cached;
+    }
+
     const symbol = `${asset}-USD`;
     const url = `https://api.exchange.coinbase.com/products/${symbol}/candles?granularity=${granularity}`;
     try {
-      const res = await fetch(url, { headers: { 'User-Agent': 'Monday-Daemon/4.7' } });
+      const res = await fetch(url, {
+        headers: { 'User-Agent': 'Monday-Daemon/4.7' },
+        signal: AbortSignal.timeout(4000)
+      });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
-      if (!Array.isArray(data) || data.length === 0) return [];
+      if (!Array.isArray(data) || data.length === 0) return cached || [];
 
-      return data
+      const candles = data
         .slice(0, 60)
         .map(c => ({
           time: c[0],
@@ -612,8 +871,11 @@ class MondayAutoPilotDaemon {
           volume: parseFloat(c[5])
         }))
         .sort((a, b) => a.time - b.time);
+      this.candleCache[cacheKey] = candles;
+      this.candleFetchedAt[cacheKey] = Date.now();
+      return candles;
     } catch (err) {
-      return this.candleCache[`${asset}_${granularity}`] || [];
+      return cached || [];
     }
   }
 
@@ -623,15 +885,17 @@ class MondayAutoPilotDaemon {
       const candles5M = await this.fetchCandles(asset, 300);
       if (candles1H.length < 10 || candles5M.length < 10) return;
 
-      this.candleCache[`${asset}_3600`] = candles1H;
-      this.candleCache[`${asset}_300`] = candles5M;
-
       const currentPrice = this.livePrices[asset] || candles5M[candles5M.length - 1].close;
-
       const relatedAsset = asset === 'BTC' ? 'ETH' : 'BTC';
       const related5M = this.candleCache[`${relatedAsset}_300`] || candles5M;
 
       const settings = this.getAutoPilotSettings();
+      const activeAccts = Array.from(this.cloudAccounts.values()).filter(a => a.enabled);
+      const evalStandards = {
+        ...settings,
+        minConfluence: Math.min(settings.minConfluence, ...activeAccts.map(a => a.settings.minConfluence)),
+        minRR: Math.min(settings.minRR, ...activeAccts.map(a => a.settings.minRR))
+      };
 
       const strategyResult = this.strategyEngine.evaluate(
         asset,
@@ -641,38 +905,32 @@ class MondayAutoPilotDaemon {
         currentPrice,
         '$',
         relatedAsset,
-        { userStandards: settings }
+        { userStandards: evalStandards }
       );
 
-      // Event Risk Shield
-      if (settings.eventShieldEnabled) {
-        const eventRisk = this.newsEngine.getOverallEventRisk(asset, 'Crypto');
-        if (eventRisk.isShieldTriggered) return;
-      }
-
-      // 1. Cooldown & Setup Exhaustion Checks
-      const cdExp = this.cooldowns.get(asset);
-      if (cdExp && Date.now() < cdExp) return;
-
-      // Ensure strategy generated valid levels before checking exhaustion and execution
       if (!strategyResult || !strategyResult.levels) return;
 
-      const isConfirmed = strategyResult.state === 'CONFIRMED';
+      const levels = strategyResult.levels;
+      const dir = strategyResult.direction || 'LONG';
       const score = Math.round(strategyResult.confluenceScore || 0);
-      const rr = Number(strategyResult.levels.rrRatio || 0);
+      const rr = Number(levels.rrRatio || 0);
+      const isStructurallyConfirmed = Boolean(
+        strategyResult.state === 'CONFIRMED' ||
+        (strategyResult.ltfStructure?.inPullbackZone && strategyResult.ltfStructure?.hasConfirmation && !strategyResult.ltfStructure?.isInvalidated)
+      );
+      if (!isStructurallyConfirmed) return;
 
-      const entryStr = this.formatDynamicPrice(strategyResult.levels.entry);
-      const targetStr = this.formatDynamicPrice(strategyResult.levels.target);
-      const setupKey = `${asset}_${strategyResult.direction}_${entryStr}_${targetStr}`;
-      const exhExp = this.exhaustedSetups.get(setupKey);
-      if (exhExp && Date.now() < exhExp) return;
-
-      // Dynamic execution eligibility matching user configured confluence and minRR
-      if (isConfirmed && score >= settings.minConfluence && rr >= settings.minRR) {
-        // 🔒 ALPHA RADAR INSTITUTIONAL BLUEPRINT SWEEP (24/7 Autonomy)
-        // When confirmed Grade A confluence forms, issue limit blueprint to Cloud Radar
+      // Issue Radar Blueprint for setups passing standard confluence & RR (without duplicate spam)
+      if (score >= settings.minConfluence && rr >= settings.minRR) {
         const hasActiveRadar = this.activeRadarSignals.some(s => s.asset === asset && (s.status === 'SIGNAL_PENDING' || s.status === 'SIGNAL_ACTIVE'));
-        if (!hasActiveRadar) {
+        const recentClosedRadar = this.activeRadarSignals.some(s => {
+          if (s.asset !== asset) return false;
+          if (!['SIGNAL_SL_HIT', 'SIGNAL_TP_HIT', 'SIGNAL_REVERSAL_EXIT'].includes(s.status)) return false;
+          const stamp = s.closed_at ? new Date(s.closed_at).getTime() : new Date(s.created_at).getTime();
+          return Number.isFinite(stamp) && (Date.now() - stamp < 15 * 60 * 1000);
+        });
+        const shieldActiveForSignal = settings.eventShieldEnabled && this.newsEngine.getOverallEventRisk(asset, 'Crypto')?.isShieldTriggered;
+        if (!hasActiveRadar && !recentClosedRadar && !shieldActiveForSignal && !this.isAccountSetupExhausted('radar', asset, dir, levels.entry, levels.target)) {
           const now = Date.now();
           const sigId = `SIG-${asset}-${now}`;
           const validityMinutes = 45;
@@ -693,10 +951,10 @@ class MondayAutoPilotDaemon {
             user_id: 'guest_autopilot',
             market: 'Crypto',
             asset,
-            direction: strategyResult.direction || 'LONG',
-            entry_price: Number(this.formatDynamicPrice(strategyResult.levels.entry)),
-            stop_loss: Number(this.formatDynamicPrice(strategyResult.levels.stopLoss)),
-            target_price: Number(this.formatDynamicPrice(strategyResult.levels.target)),
+            direction: dir,
+            entry_price: Number(this.formatDynamicPrice(levels.entry)),
+            stop_loss: Number(this.formatDynamicPrice(levels.stopLoss)),
+            target_price: Number(this.formatDynamicPrice(levels.target)),
             position_size: 0,
             risk_usd: 0,
             reward_usd: 0,
@@ -715,40 +973,22 @@ class MondayAutoPilotDaemon {
           this.pushRadarUpdates([newRadarSig]).catch(() => {});
           this.log(`📡 [24/7 RADAR SIGNAL ISSUED] ${asset} ${newRadarSig.direction} Limit @ $${newRadarSig.entry_price} (SL: $${newRadarSig.stop_loss}, TP: $${newRadarSig.target_price}, Score: ${score}%)`, 'SIGNAL');
         }
-
-        // Enforce maximum concurrent active basket limit (e.g. 10 trades)
-        if (this.paperTrader.openPositions.length >= settings.maxTrades) {
-          return;
-        }
-
-        // Per-Asset Mutual Exclusion Lock: Never open multiple trades or opposing Long/Short on the same coin
-        const alreadyOpen = this.paperTrader.openPositions.some(p => p.asset === asset);
-        if (alreadyOpen) return;
-
-        // Zero-tolerance price check: Never enter if live price has already touched or breached SL or TP
-        const dir = strategyResult.direction || 'LONG';
-        const levels = strategyResult.levels;
-        if (dir === 'LONG' && (currentPrice >= levels.target || currentPrice <= levels.stopLoss)) return;
-        if (dir === 'SHORT' && (currentPrice <= levels.target || currentPrice >= levels.stopLoss)) return;
-
-        // Institutional Entry Zone Check:
-        // Execute immediately if live price is already sitting in the valid entry/pullback zone.
-        // For LONG: price is at or in discount of limit entry (<= entry), without breaching stop loss.
-        // For SHORT: price is at or in premium of limit entry (>= entry), without breaching stop loss.
-        // If price is waiting above limit (LONG) or below limit (SHORT), the pending Radar Limit Order
-        // will automatically trigger and fill via auditRadarSignals() as soon as the market touches the level.
-        const isInEntryZone = dir === 'LONG'
-          ? (currentPrice <= levels.entry && currentPrice > levels.stopLoss)
-          : (currentPrice >= levels.entry && currentPrice < levels.stopLoss);
-
-        if (isInEntryZone) {
-          if (settings.autoPilotEnabled !== false && this.autoPilotEnabled !== false) {
-            await this.executeAutonomousTrade(asset, strategyResult, currentPrice);
-          } else {
-            this.log(`[Auto-Pilot Standby] Confirmed setup on ${asset}, but Auto-Pilot is set to OFF in Cloud.`, 'INFO');
-          }
-        }
       }
+
+      // Execute across all 24/7 Cloud Accounts (Website + Delta Exchange India)
+      await this.executeCloudAccounts({
+        asset,
+        direction: dir,
+        entry: levels.entry,
+        stopLoss: levels.stopLoss,
+        target: levels.target,
+        rrRatio: rr,
+        confluenceScore: score,
+        confluenceGrade: strategyResult.confluenceGrade || 'GRADE A',
+        reasoning: strategyResult.reasoning || ['Grade A Institutional Confluence'],
+        currentPrice,
+        fromSignal: false
+      });
     } catch (err) {
       this.log(`Error evaluating ${asset}: ${err.message}`, 'WARN');
     }
@@ -772,153 +1012,219 @@ class MondayAutoPilotDaemon {
   }
 
   async executeSignalFillTrade(sig, currentPrice) {
-    const settings = this.getAutoPilotSettings();
-    if (!await this.paperEntryAllowed()) return;
-    if (settings.autoPilotEnabled === false || this.autoPilotEnabled === false) return;
-
-    // Enforce maximum concurrent active basket limit
-    if (this.paperTrader.openPositions.length >= settings.maxTrades) {
-      this.log(`[Auto-Pilot Signal Fill] Max trades (${settings.maxTrades}) reached. Skipping ${sig.asset}.`, 'INFO');
-      return;
-    }
-
-    // Per-Asset Mutual Exclusion Lock
-    const alreadyOpen = this.paperTrader.openPositions.some(p => p.asset === sig.asset);
-    if (alreadyOpen) return;
-
-    const dir = sig.direction || 'LONG';
-    const entry = Number(sig.entry_price) || currentPrice;
-    const stopLoss = Number(sig.stop_loss);
-    const target = Number(sig.target_price);
-    const rr = Number(sig.rr_ratio) || 2.5;
-
-    // Sanity check: ensure price has not breached SL or reached TP
-    if (dir === 'LONG' && (currentPrice <= stopLoss || currentPrice >= target)) return;
-    if (dir === 'SHORT' && (currentPrice >= stopLoss || currentPrice <= target)) return;
-
-    const lev = settings.leverage || 20;
-    const balance = this.paperTrader.balance || 2000;
-    const configuredMargin = Number(settings.marginUSD);
-    const marginUSD = (Number.isFinite(configuredMargin) && configuredMargin >= 0.1)
-      ? configuredMargin
-      : +(balance * 0.01).toFixed(2);
-    const stopLossDistance = Math.abs(entry - stopLoss);
-    if (stopLossDistance <= 0) return;
-
-    const notional = +(marginUSD * lev).toFixed(2);
-    const rawPos = notional / entry;
-    const posSize = entry >= 1000
-      ? +rawPos.toFixed(6)
-      : (entry >= 1 ? +rawPos.toFixed(4) : +rawPos.toFixed(2));
-    const riskUSD = +(Math.max(0.01, stopLossDistance * posSize)).toFixed(2);
-    const rewardUSD = +(riskUSD * rr).toFixed(2);
-
-    const liqPrice = this.derivativesEngine.calcLiquidationPrice({
-      entry,
-      direction: dir,
-      leverage: lev,
-      asset: sig.asset,
-      market: 'Crypto'
-    });
-
     let meta = {};
-    try { meta = typeof sig.strategy === 'string' ? JSON.parse(sig.strategy) : (sig.strategy || {}); } catch (e) {}
-
-    this.log(`⚡ [AUTO-PILOT DESK EXECUTION] Trade triggered from Radar Signal: ${sig.asset} ${dir}!`, 'SIGNAL');
-    this.log(`Entry: $${entry} | SL: $${stopLoss} | TP: $${target} | RR: 1:${rr} | Risk: $${riskUSD} (1.0%) | Margin: $${marginUSD}`);
-
-    const trade = this.paperTrader.executePaperTrade({
+    try { meta = typeof sig.strategy === 'string' ? JSON.parse(sig.strategy) : (sig.strategy || {}); } catch {}
+    await this.executeCloudAccounts({
       asset: sig.asset,
-      market: 'Crypto',
-      direction: dir,
-      entry,
-      stopLoss,
-      target,
-      positionSize: posSize,
-      riskUSD,
-      rewardUSD,
-      rrRatio: rr,
-      leverage: lev,
-      marginUSD,
-      notionalUSD: notional,
-      liquidationPrice: liqPrice,
-      conditions: meta.rationale || ['Grade A Institutional Confluence', 'Limit Triggered'],
-      historicalContext: 'Supportive (Institutional Sweep)',
-      eventRisk: 'Low (Shield Verified)',
-      aiReasoning: `Autonomous Radar Fill Execution. Entry: $${entry}, SL: $${stopLoss}, TP: $${target}, RR: 1:${rr}.`
+      direction: sig.direction || 'LONG',
+      entry: Number(sig.entry_price) || currentPrice,
+      stopLoss: Number(sig.stop_loss),
+      target: Number(sig.target_price),
+      rrRatio: Number(sig.rr_ratio) || 2.5,
+      confluenceScore: Number(meta.confluenceScore) || 85,
+      confluenceGrade: meta.confluenceGrade || 'GRADE A',
+      reasoning: meta.rationale || ['Grade A Institutional Confluence', 'Limit Triggered'],
+      currentPrice,
+      fromSignal: true
     });
-
-    if (!trade) return;
-    this.log(`✅ [TRADE OPENED ON DESK] ID: ${trade.id} | ${sig.asset} ${dir} | Margin: $${marginUSD}`, 'SUCCESS');
-    await this.syncTradeToSupabase(trade);
   }
 
   async executeAutonomousTrade(asset, strategyResult, currentPrice) {
-    const settings = this.getAutoPilotSettings();
-    if (!await this.paperEntryAllowed()) return;
-    if (this.paperTrader.openPositions.length >= settings.maxTrades || this.paperTrader.openPositions.some(p => p.asset === asset)) return;
-    const dir = strategyResult.direction || 'LONG';
-    const levels = strategyResult.levels;
-    const lev = settings.leverage || 20;
-    const balance = this.paperTrader.balance || 2000;
-    const configuredMargin = Number(settings.marginUSD);
-    const marginUSD = (Number.isFinite(configuredMargin) && configuredMargin >= 0.1)
-      ? configuredMargin
-      : +(balance * 0.01).toFixed(2);
-    const stopLossDistance = Math.abs(currentPrice - levels.stopLoss);
-    if (stopLossDistance <= 0) return;
-
-    const notional = +(marginUSD * lev).toFixed(2);
-    const rawPos = notional / currentPrice;
-    const posSize = currentPrice >= 1000
-      ? +rawPos.toFixed(6)
-      : (currentPrice >= 1 ? +rawPos.toFixed(4) : +rawPos.toFixed(2));
-    const riskUSD = +(Math.max(0.01, stopLossDistance * posSize)).toFixed(2);
-    const rewardUSD = +(riskUSD * (Number(levels.rrRatio) || 2.5)).toFixed(2);
-
-    const liqPrice = this.derivativesEngine.calcLiquidationPrice({
-      entry: currentPrice,
-      direction: dir,
-      leverage: lev,
+    const levels = strategyResult?.levels;
+    if (!levels) return;
+    await this.executeCloudAccounts({
       asset,
-      market: 'Crypto'
-    });
-
-    this.log(`⚡ [AUTO-PILOT SIGNAL CONFIRMED] ${asset} ${dir}`, 'SIGNAL');
-    this.log(`Entry: $${currentPrice} (Live Tick) | SL: $${levels.stopLoss} | TP: $${levels.target} | RR: 1:${levels.rrRatio}`);
-    this.log(`Confluence: ${strategyResult.confluenceScore}% (${strategyResult.confluenceGrade}) | Risk: $${riskUSD} (1.0%)`);
-
-    const trade = this.paperTrader.executePaperTrade({
-      asset,
-      market: 'Crypto',
-      direction: dir,
-      entry: currentPrice,
+      direction: strategyResult.direction || 'LONG',
+      entry: levels.entry,
       stopLoss: levels.stopLoss,
       target: levels.target,
-      positionSize: posSize,
-      riskUSD,
-      rewardUSD,
-      rrRatio: levels.rrRatio,
-      leverage: lev,
-      marginUSD,
-      notionalUSD: notional,
-      liquidationPrice: liqPrice,
-      conditions: strategyResult.reasons || ['Grade A Institutional Confluence'],
-      historicalContext: 'Supportive (Institutional Sweep)',
-      eventRisk: 'Low (Shield Verified)',
-      aiReasoning: `Autonomous 1:${levels.rrRatio} RR execution. Entry: $${levels.entry}, SL: $${levels.stopLoss}, TP: $${levels.target}.`
+      rrRatio: Number(levels.rrRatio) || 2.5,
+      confluenceScore: Math.round(strategyResult.confluenceScore || 0),
+      confluenceGrade: strategyResult.confluenceGrade || 'GRADE A',
+      reasoning: strategyResult.reasoning || ['Grade A Institutional Confluence'],
+      currentPrice,
+      fromSignal: false
     });
-
-    if (!trade) return;
-    this.log(`✅ [TRADE OPENED] ID: ${trade.id} | ${asset} ${dir} | Margin: $${marginUSD}`, 'SUCCESS');
-    await this.syncTradeToSupabase(trade);
   }
 
-  async syncTradeToSupabase(trade) {
+  async executeCloudAccounts(setup) {
+    const {
+      asset,
+      direction = 'LONG',
+      entry,
+      stopLoss,
+      target,
+      rrRatio = 2.5,
+      confluenceScore = 0,
+      confluenceGrade = 'GRADE A',
+      reasoning = ['24/7 Cloud Autonomous Execution'],
+      currentPrice,
+      fromSignal = false
+    } = setup;
+
+    const accounts = Array.from(this.cloudAccounts.values()).filter(a => a.enabled);
+    if (accounts.length === 0) return;
+
+    const livePrice = Number(currentPrice) || Number(entry);
+    const dir = direction.toUpperCase();
+    const rawEntry = Number(entry);
+    const sl = Number(stopLoss);
+    const tp = Number(target);
+    if (!(livePrice > 0 && rawEntry > 0 && sl > 0 && tp > 0)) return;
+
+    const isLong = dir === 'LONG';
+    const tpProgress = Math.abs(tp - rawEntry) > 0
+      ? (isLong ? (livePrice - rawEntry) : (rawEntry - livePrice)) / Math.abs(tp - rawEntry)
+      : 0;
+    const isInEntryZone = isLong
+      ? (livePrice > sl && livePrice < tp && livePrice <= rawEntry * 1.01 && tpProgress < 0.35)
+      : (livePrice < sl && livePrice > tp && livePrice >= rawEntry * 0.99 && tpProgress < 0.35);
+    if (!isInEntryZone) return;
+
+    const eventRisk = this.newsEngine.getOverallEventRisk(asset, 'Crypto');
+    const headers = this.getSupabaseHeaders(true);
+
+    for (const acct of accounts) {
+      try {
+        const s = acct.settings;
+        if (s.eventShieldEnabled && eventRisk?.isShieldTriggered) continue;
+        if (confluenceScore < s.minConfluence || rrRatio < s.minRR) continue;
+        if (this.getAccountCooldown(acct.userId, asset, dir)) continue;
+        if (this.isAccountSetupExhausted(acct.userId, asset, dir, rawEntry, tp)) continue;
+
+        const route = await readTarget(SUPABASE_URL, headers, acct.userId);
+        if (!route || !acct.enabled) continue;
+        acct.route = route;
+
+        let executedAny = false;
+
+        // 1. Live Delta Exchange India 24/7 Cloud Execution
+        if (permitsVenue(route, 'delta') && acct.deltaApiKey && acct.deltaApiSecret) {
+          try {
+            const result = await this.deltaEntries.submit(
+              acct.userId,
+              {
+                symbol: `${asset}USD`,
+                direction: dir,
+                margin: s.marginUSD,
+                leverage: s.leverage,
+                maxTrades: s.maxTrades,
+                entry: rawEntry,
+                stop: sl,
+                target: tp
+              },
+              async (method, apiPath, payload) => {
+                if (method === 'POST') {
+                  const latestRoute = await readTarget(SUPABASE_URL, headers, acct.userId);
+                  if (!permitsVenue(latestRoute, 'delta')) {
+                    throw new Error('Saved Auto-Pilot destination excludes Delta');
+                  }
+                }
+                return this.deltaIndiaRequest(method, apiPath, acct.deltaApiKey, acct.deltaApiSecret, payload);
+              }
+            );
+
+            if (result?.order?.id) {
+              executedAny = true;
+              this.cloudStatus.lastCloudExecutionAt = new Date().toISOString();
+              this.cloudStatus.lastDeltaSkipReason = null;
+              this.log(`⚡ [24/7 CLOUD DELTA] ${acct.userId.slice(0, 8)} ${asset} ${dir} @ $${livePrice} | Margin: $${s.marginUSD} @ ${s.leverage}x | Order: ${result.order.id}`, 'SUCCESS');
+            } else if (result?.skipped) {
+              this.cloudStatus.lastDeltaSkipReason = `${asset}: ${result.skipped}`;
+              this.log(`[24/7 Cloud Delta] Skipped ${acct.userId.slice(0, 8)} ${asset}: ${result.skipped}`, 'INFO');
+            }
+          } catch (deltaErr) {
+            this.cloudStatus.lastDeltaSkipReason = `${asset}: ${deltaErr.message}`;
+            this.log(`[24/7 Cloud Delta Error] ${acct.userId.slice(0, 8)} ${asset}: ${deltaErr.message}`, 'WARN');
+          }
+        }
+
+        // 2. Website Paper Desk 24/7 Cloud Execution
+        if (permitsVenue(route, 'website')) {
+          const trader = acct.paperTrader;
+          if (trader.openPositions.length < s.maxTrades && !trader.openPositions.some(p => p.asset === asset)) {
+            const fillPrice = fromSignal ? rawEntry : livePrice;
+            const stopLossDistance = Math.abs(fillPrice - sl);
+            if (stopLossDistance > 0) {
+              const notional = +(s.marginUSD * s.leverage).toFixed(2);
+              const rawPos = notional / fillPrice;
+              const posSize = fillPrice >= 1000
+                ? +rawPos.toFixed(6)
+                : (fillPrice >= 1 ? +rawPos.toFixed(4) : (fillPrice >= 0.01 ? +rawPos.toFixed(2) : Math.round(rawPos)));
+              const riskUSD = +(Math.max(0.01, stopLossDistance * posSize)).toFixed(2);
+              const rewardUSD = +(riskUSD * rrRatio).toFixed(2);
+              const liqPrice = this.derivativesEngine.calcLiquidationPrice({
+                entry: fillPrice,
+                direction: dir,
+                leverage: s.leverage,
+                asset,
+                market: 'Crypto'
+              });
+              const trade = trader.executePaperTrade({
+                asset,
+                market: 'Crypto',
+                direction: dir,
+                entry: fillPrice,
+                stopLoss: sl,
+                target: tp,
+                positionSize: posSize,
+                riskUSD,
+                rewardUSD,
+                rrRatio,
+                leverage: s.leverage,
+                marginUSD: s.marginUSD,
+                notionalUSD: notional,
+                liquidationPrice: liqPrice,
+                conditions: reasoning,
+                historicalContext: 'Supportive (24/7 Cloud Daemon)',
+                eventRisk: 'Low (Shield Verified)',
+                aiReasoning: `24/7 Cloud Execution (${confluenceGrade} ${confluenceScore}%). Entry: $${fillPrice}, SL: $${sl}, TP: $${tp}, Margin: $${s.marginUSD} @ ${s.leverage}x.`
+              });
+              if (trade) {
+                executedAny = true;
+                this.cloudStatus.lastCloudExecutionAt = new Date().toISOString();
+                this.log(`✅ [24/7 CLOUD WEB] ${acct.userId.slice(0, 8)} ${asset} ${dir} | ID: ${trade.id} | Margin: $${s.marginUSD}`, 'SUCCESS');
+                await this.syncTradeToSupabase(trade, acct.userId);
+              }
+            }
+          }
+        }
+
+        if (executedAny) {
+          this.markAccountSetupExhausted(acct.userId, asset, dir, rawEntry, tp);
+        }
+      } catch (err) {
+        this.log(`[24/7 Cloud Exec] Account ${acct.userId.slice(0, 8)} ${asset}: ${err.message}`, 'WARN');
+      }
+    }
+  }
+
+  async syncTradeToSupabase(trade, explicitUserId = null) {
     try {
+      const targetUserId = explicitUserId || this.paperTrader.userId || 'guest_autopilot';
+      const useServiceRole = targetUserId !== 'guest_autopilot' || Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY);
+      const strategyMeta = trade.exitReason === 'REVERSAL_EXIT'
+        ? JSON.stringify({
+            exitReason: trade.exitReason,
+            reversal: trade.reversal,
+            openedAt: trade.openedAt,
+            closedAt: trade.closedAt,
+            feesUSD: trade.feesUSD,
+            grossPnLUSD: trade.grossPnLUSD,
+            leverage: trade.leverage,
+            marginUSD: trade.marginUSD
+          })
+        : JSON.stringify({
+            leverage: trade.leverage || 20,
+            marginUSD: trade.marginUSD || trade.riskUSD,
+            openedAt: trade.openedAt || Date.now(),
+            feesUSD: trade.feesUSD || 0,
+            grossPnLUSD: trade.grossPnLUSD || 0
+          });
+
       const payload = {
         id: trade.id,
-        user_id: this.paperTrader.userId || 'guest_autopilot',
+        user_id: targetUserId,
         market: 'Crypto',
         asset: trade.asset,
         direction: trade.direction,
@@ -926,7 +1232,7 @@ class MondayAutoPilotDaemon {
         stop_loss: trade.stopLoss,
         target_price: trade.target,
         position_size: trade.positionSize,
-        risk_usd: trade.riskUSD,
+        risk_usd: trade.marginUSD || trade.riskUSD,
         reward_usd: trade.rewardUSD,
         rr_ratio: trade.rrRatio ? parseFloat(trade.rrRatio) : 3.0,
         status: trade.status || 'OPEN',
@@ -935,22 +1241,22 @@ class MondayAutoPilotDaemon {
         r_multiple: trade.rMultiple || 0,
         exit_price: trade.exitPrice || null,
         timeframe: '5M',
-        strategy: trade.exitReason === 'REVERSAL_EXIT' ? JSON.stringify({
-          exitReason: trade.exitReason, reversal: trade.reversal, openedAt: trade.openedAt,
-          closedAt: trade.closedAt, feesUSD: trade.feesUSD, grossPnLUSD: trade.grossPnLUSD
-        }) : '20x Isolated HTF-Trend Pullback'
+        strategy: strategyMeta
       };
 
-      await fetch(`${SUPABASE_URL}/rest/v1/paper_trades`, {
+      const res = await fetch(`${SUPABASE_URL}/rest/v1/paper_trades`, {
         method: 'POST',
         headers: {
-          'apikey': SUPABASE_KEY,
-          'Authorization': `Bearer ${SUPABASE_KEY}`,
+          ...this.getSupabaseHeaders(useServiceRole),
           'Content-Type': 'application/json',
           'Prefer': 'resolution=merge-duplicates'
         },
         body: JSON.stringify(payload)
       });
+      if (!res.ok) {
+        const msg = await res.text().catch(() => res.status);
+        this.log(`Supabase Sync Warning (${targetUserId.slice(0, 8)}): ${msg}`, 'WARN');
+      }
     } catch (err) {
       this.log(`Supabase Sync Error: ${err.message}`, 'WARN');
     }
@@ -963,7 +1269,7 @@ class MondayAutoPilotDaemon {
       try {
         for (const asset of this.candidateAssets) {
           await this.scanAsset(asset);
-          await new Promise(r => setTimeout(r, 200));
+          await new Promise(r => setTimeout(r, 150));
         }
       } catch (err) {
         this.log(`Scanner error: ${err.message}`, 'WARN');
@@ -973,22 +1279,140 @@ class MondayAutoPilotDaemon {
     }, this.scanIntervalMs);
   }
 
+  async reviewDeltaReversals() {
+    if (!process.env.SUPABASE_SERVICE_ROLE_KEY) return;
+    const headers = this.getSupabaseHeaders(true);
+    const barSeconds = 300;
+    const bucket = Math.floor(Date.now() / 300000);
+
+    for (const acct of this.cloudAccounts.values()) {
+      if (!acct.enabled || !acct.deltaApiKey || !acct.deltaApiSecret || !permitsVenue(acct.route, 'delta')) continue;
+      try {
+        const route = await readTarget(SUPABASE_URL, headers, acct.userId);
+        if (!permitsVenue(route, 'delta')) continue;
+
+        const posData = await this.deltaIndiaRequest('GET', '/v2/positions/margined', acct.deltaApiKey, acct.deltaApiSecret);
+        const rawList = Array.isArray(posData?.result) ? posData.result : [];
+        const openDelta = rawList.filter(p => Number(p.size) !== 0);
+        if (openDelta.length === 0) continue;
+
+        const positions = await positionTargets(openDelta, apiPath =>
+          this.deltaIndiaRequest('GET', apiPath, acct.deltaApiKey, acct.deltaApiSecret));
+
+        for (const p of positions) {
+          const size = Number(p.size);
+          const long = size > 0;
+          const symbol = String(p.product_symbol || '');
+          const asset = symbol.replace(/USD$/, '');
+          const openedAt = Date.parse(p.created_at);
+          if (!asset || !Number.isFinite(openedAt) || openedAt <= 0) continue;
+
+          const checkKey = `${acct.userId}:${symbol}`;
+          if (this.deltaCheckedBuckets.get(checkKey) === bucket) continue;
+
+          const stopLoss = long
+            ? (p.sl_prices?.length ? Math.max(...p.sl_prices) : 0)
+            : (p.sl_prices?.length ? Math.min(...p.sl_prices) : Number.MAX_SAFE_INTEGER);
+          const target = long
+            ? (p.tp_prices?.length ? Math.min(...p.tp_prices) : Number.MAX_SAFE_INTEGER)
+            : (p.tp_prices?.length ? Math.max(...p.tp_prices) : 0);
+
+          const deltaPosObj = {
+            id: `${checkKey}:${openedAt}`,
+            asset,
+            direction: long ? 'LONG' : 'SHORT',
+            openedAt,
+            stopLoss,
+            target
+          };
+
+          try {
+            const product = encodeURIComponent(`${asset}-USD`);
+            const cRes = await fetch(`https://api.exchange.coinbase.com/products/${product}/candles?granularity=300`, {
+              signal: AbortSignal.timeout(5000),
+              cache: 'no-store'
+            });
+            if (!cRes.ok) continue;
+            const rows = await cRes.json();
+            if (!Array.isArray(rows) || rows.length === 0) continue;
+
+            const entryEnd = Math.floor(openedAt / 300000) * barSeconds;
+            if (!this.deltaEntryBars.has(deltaPosObj.id)) {
+              let history = rows;
+              if (!rows.some(r => Number(r[0]) === entryEnd - 3 * barSeconds)) {
+                const start = new Date((entryEnd - 3 * barSeconds) * 1000).toISOString();
+                const end = new Date(entryEnd * 1000).toISOString();
+                const hRes = await fetch(`https://api.exchange.coinbase.com/products/${product}/candles?granularity=300&start=${start}&end=${end}`, {
+                  signal: AbortSignal.timeout(5000),
+                  cache: 'no-store'
+                });
+                if (hRes.ok) history = await hRes.json();
+              }
+              this.deltaEntryBars.set(deltaPosObj.id, history.filter(r => Number(r[0]) >= entryEnd - 900 && Number(r[0]) < entryEnd));
+            }
+
+            this.deltaCheckedBuckets.set(checkKey, bucket);
+            const confirmation = reversalConfirmation(deltaPosObj, rows, Date.now(), this.deltaEntryBars.get(deltaPosObj.id));
+            if (!confirmation || Date.now() - confirmation.confirmedAt >= 300000) continue;
+
+            const tRes = await fetch(`https://api.exchange.coinbase.com/products/${product}/ticker`, {
+              signal: AbortSignal.timeout(5000),
+              cache: 'no-store'
+            });
+            if (!tRes.ok) continue;
+            const ticker = await tRes.json();
+            const age = Date.now() - Date.parse(ticker.time);
+            const price = Number(ticker.price);
+            if (!(age >= -5000 && age <= 60000) || !(price > 0)) continue;
+
+            const inside = long
+              ? (price > stopLoss && price < target && price < confirmation.level)
+              : (price < stopLoss && price > target && price > confirmation.level);
+            if (!inside) continue;
+
+            const latestRoute = await readTarget(SUPABASE_URL, headers, acct.userId);
+            if (!permitsVenue(latestRoute, 'delta')) continue;
+
+            await this.deltaIndiaRequest('POST', '/v2/orders', acct.deltaApiKey, acct.deltaApiSecret, {
+              product_symbol: symbol,
+              size: Math.abs(Math.round(size)),
+              side: long ? 'sell' : 'buy',
+              order_type: 'market_order',
+              reduce_only: true
+            });
+            this.cloudStatus.lastReversalCutAt = new Date().toISOString();
+            this.setAccountCooldown(acct.userId, asset, deltaPosObj.direction, 180000);
+            this.log(`🛑 [24/7 DELTA REVERSAL AUTO-CUT] ${acct.userId.slice(0, 8)} ${symbol} (${deltaPosObj.direction}) closed at $${price} after 5m structure break.`, 'SETTLED');
+          } catch {}
+        }
+      } catch (err) {
+        this.log(`[24/7 Delta Reversal] ${acct.userId.slice(0, 8)}: ${err.message}`, 'WARN');
+      }
+    }
+  }
+
   async reviewReversals() {
     this.reversalMonitor ??= new ReversalMonitor();
-    const enabled = () => this.autoPilotEnabled === true && this.getAutoPilotSettings().autoPilotEnabled !== false;
-    await this.reversalMonitor.review(this.paperTrader, enabled, async closed => {
-      const key = [closed.asset, closed.direction, this.formatDynamicPrice(closed.entry), this.formatDynamicPrice(closed.target)].join('_');
-      this.exhaustedSetups.set(key, Date.now() + 1800000);
-      await this.syncTradeToSupabase(closed);
-      const signal = this.activeRadarSignals.find(s => s.status === 'SIGNAL_ACTIVE' &&
-        s.asset === closed.asset && s.direction === closed.direction &&
-        Number(s.entry_price) === Number(closed.entry) && Number(s.target_price) === Number(closed.target));
-      if (signal) {
-        Object.assign(signal, { status: 'SIGNAL_REVERSAL_EXIT', closed_at: closed.closedAt,
-          exit_price: closed.exitPrice, r_multiple: closed.rMultiple, pnl_usd: closed.pnlUSD, result: closed.result });
-        await this.pushRadarUpdates([signal]);
-      }
-    });
+    for (const { userId, trader } of this.getActiveTraders()) {
+      const acct = this.cloudAccounts.get(userId);
+      const isEnabled = () => acct
+        ? acct.enabled && permitsVenue(acct.route, 'website')
+        : (this.autoPilotEnabled === true && this.getAutoPilotSettings().autoPilotEnabled !== false);
+      await this.reversalMonitor.review(trader, isEnabled, async closed => {
+        this.markAccountSetupExhausted(userId, closed.asset, closed.direction, closed.entry, closed.target);
+        this.setAccountCooldown(userId, closed.asset, closed.direction, 180000);
+        await this.syncTradeToSupabase(closed, userId);
+        const signal = this.activeRadarSignals.find(s => s.status === 'SIGNAL_ACTIVE' &&
+          s.asset === closed.asset && s.direction === closed.direction &&
+          Number(s.entry_price) === Number(closed.entry) && Number(s.target_price) === Number(closed.target));
+        if (signal) {
+          Object.assign(signal, { status: 'SIGNAL_REVERSAL_EXIT', closed_at: closed.closedAt,
+            exit_price: closed.exitPrice, r_multiple: closed.rMultiple, pnl_usd: closed.pnlUSD, result: closed.result });
+          await this.pushRadarUpdates([signal]);
+        }
+      });
+    }
+    await this.reviewDeltaReversals();
   }
 
   startHeartbeatLoop() {
@@ -1011,14 +1435,11 @@ class MondayAutoPilotDaemon {
       try {
         await this.fetchRadarSignals();
         await fetch(`${SUPABASE_URL}/rest/v1/paper_trades?limit=1`, {
-          headers: {
-            'apikey': SUPABASE_KEY,
-            'Authorization': `Bearer ${SUPABASE_KEY}`
-          }
+          headers: this.getSupabaseHeaders(true)
         });
       } catch (e) {}
 
-      this.log(`💓 [Heartbeat] Uptime: ${uptimeSec}s | Wallet: $${bal} | Open Trades: ${openCount} | Closed: ${closedCount} | Radar Signals: ${radarCount} | WS: ${wsStatus}`);
+      this.log(`💓 [Heartbeat] Uptime: ${uptimeSec}s | Wallet: $${bal} | Open: ${openCount} | Closed: ${closedCount} | Signals: ${radarCount} | 24x7 Accts: ${this.cloudStatus.activeDeltaAccounts} Delta / ${this.cloudStatus.activeWebsiteAccounts} Web | SRKey: ${this.cloudStatus.serviceRoleConfigured ? 'YES' : 'MISSING'} | WS: ${wsStatus}`);
     }, this.heartbeatIntervalMs);
   }
 
@@ -1288,6 +1709,10 @@ class MondayAutoPilotDaemon {
           radarSignalsCount: this.activeRadarSignals.length,
           activeSettings: this.getAutoPilotSettings(),
           wsConnected: this.isWsConnected,
+          cloud24x7: {
+            ...this.cloudStatus,
+            candidateAssetsCount: this.candidateAssets.length
+          },
           timestamp: new Date().toISOString()
         }));
       });
@@ -1301,8 +1726,12 @@ class MondayAutoPilotDaemon {
   }
 }
 
-// Start Daemon
-const daemon = new MondayAutoPilotDaemon();
-daemon.init().catch(err => {
-  console.error('[Fatal Daemon Crash]:', err);
-});
+export { MondayAutoPilotDaemon };
+
+const isDirectRun = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isDirectRun) {
+  const daemon = new MondayAutoPilotDaemon();
+  daemon.init().catch(err => {
+    console.error('[Fatal Daemon Crash]:', err);
+  });
+}

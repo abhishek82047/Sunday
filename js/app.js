@@ -593,6 +593,12 @@ export class App {
           const posSz = Number(ct.position_size || 0);
           const notional = +(entryP * posSz).toFixed(2);
           const entryFee = +(notional * 0.0005).toFixed(2);
+          let openMeta = {};
+          if (ct.strategy) {
+            try { openMeta = typeof ct.strategy === 'string' ? JSON.parse(ct.strategy) : ct.strategy; } catch {}
+          }
+          const openLev = Number(openMeta?.leverage) || 20;
+          const openMargin = Number(openMeta?.marginUSD) > 0 ? Number(openMeta.marginUSD) : Number(ct.risk_usd || 20);
           this.paperTrader.openPositions.push({
             id: ct.id,
             market: ct.market || 'Crypto',
@@ -602,11 +608,11 @@ export class App {
             stopLoss: Number(ct.stop_loss),
             target: Number(ct.target_price),
             positionSize: posSz,
-            riskUSD: Number(ct.risk_usd || 20),
+            riskUSD: Number(ct.risk_usd || openMargin),
             rewardUSD: Number(ct.reward_usd || 60),
             rrRatio: Number(ct.rr_ratio || 3.0),
-            leverage: 20,
-            marginUSD: Number(ct.risk_usd || 20),
+            leverage: openLev,
+            marginUSD: openMargin,
             notionalUSD: notional,
             entryFeeUSD: entryFee,
             estExitFeeUSD: entryFee,
@@ -617,7 +623,7 @@ export class App {
             unrealizedR: 0,
             roePercent: 0,
             feesUSD: +(entryFee * 2 * 1.18).toFixed(2),
-            openedAt: new Date(ct.created_at).getTime()
+            openedAt: Number(openMeta?.openedAt) || new Date(ct.created_at).getTime()
           });
           changed = true;
         }
