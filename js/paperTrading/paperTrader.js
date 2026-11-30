@@ -645,11 +645,12 @@ export class PaperTrader {
             console.warn(`[PaperTrader] Coinbase candle fetch failed for ${pos.asset} catch-up:`, fetchErr.message);
           }
 
-          // Fallback to adapter candle cache / synthetic if REST failed
+          // Fallback to adapter candle cache ONLY if real (never synthetic random-walk candles!)
           if ((!candles || candles.length === 0) && cryptoAdapter && typeof cryptoAdapter.getHistoricalCandles === 'function') {
             try {
               const cached = await cryptoAdapter.getHistoricalCandles(cleanAsset, '5M');
-              if (Array.isArray(cached) && cached.length > 0) {
+              const isSynth = typeof cryptoAdapter.isAssetSynthetic === 'function' && cryptoAdapter.isAssetSynthetic(cleanAsset);
+              if (!isSynth && Array.isArray(cached) && cached.length > 0) {
                 candles = cached.map(c => ({
                   time: typeof c.time === 'number' ? (c.time > 1e11 ? c.time : c.time * 1000) : Date.now(),
                   low: c.low,
@@ -708,8 +709,9 @@ export class PaperTrader {
           }
         }
 
-        // Final safety net: if candles were unavailable or didn't trigger, but live price is past level
-        if (!hitResult && cryptoAdapter && typeof cryptoAdapter.getCurrentPrice === 'function') {
+        // Final safety net: if candles were unavailable or didn't trigger, but verified live price is past level
+        const isSynthPrice = cryptoAdapter && typeof cryptoAdapter.isAssetSynthetic === 'function' && cryptoAdapter.isAssetSynthetic(cleanAsset);
+        if (!hitResult && !isSynthPrice && cryptoAdapter && typeof cryptoAdapter.getCurrentPrice === 'function') {
           const livePrice = Number(cryptoAdapter.getCurrentPrice(cleanAsset) || 0);
           if (livePrice > 0) {
             const hitStop = pos.stopLoss ? (isLong ? (livePrice <= pos.stopLoss) : (livePrice >= pos.stopLoss)) : false;

@@ -790,6 +790,7 @@ export class App {
       // 5. Merge Alpha Signals from Cloud into SignalEngine & Auto-Pilot Desk
       if (this.signalEngine && cloudSignals.length > 0) {
         this.signalEngine.mergeCloudSignals(cloudSignals);
+        this.signalEngine.syncPortfolioStatus(this.paperTrader.openPositions);
         for (const closed of this.paperTrader.trades) {
           if (closed.exitReason === 'REVERSAL_EXIT') this.signalEngine.onPositionClosed(closed);
         }
@@ -2560,7 +2561,8 @@ export class App {
     const webPos = (this.paperTrader?.openPositions || []).find(
       p => String(p.asset || '').toUpperCase() === asset && (!dir || String(p.direction || '').toUpperCase() === dir)
     ) || null;
-    const web = Boolean(sig.inPortfolio) || Boolean(webPos);
+    // Strictly reflect actual live Website open positions (never stale sig.inPortfolio)
+    const web = Boolean(webPos);
     const deltaPos = (this._deltaLivePositions || []).find(p => {
       const size = Number(p.size || 0);
       if (size === 0) return false;
