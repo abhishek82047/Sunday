@@ -3951,6 +3951,134 @@ export class TerminalUI {
     return `${currencySymbol}${n.toFixed(6)}`;
   }
 
+  _buildSignalTelemetryHtml(s, liveVenues = {}) {
+    if (!s || (s.status !== 'PENDING' && s.status !== 'ACTIVE')) return '';
+    const isLong = s.direction === 'LONG';
+    const webLtp = Number(this.callbacks.onGetAssetPrice?.(s.asset) || 0);
+    const deltaPos = liveVenues?.deltaPos || null;
+    const webPos = liveVenues?.webPos || null;
+    const inWeb = Boolean(liveVenues?.web);
+    const inDelta = Boolean(liveVenues?.delta);
+    const deltaMark = Number(deltaPos?.mark_price || 0);
+    const primaryLtp = (inDelta && !inWeb && deltaMark > 0) ? deltaMark : (webLtp || deltaMark);
+    if (!(primaryLtp > 0)) return '';
+
+    const entryNum = Number(s.entryPrice || 0);
+    const slNum = Number(s.stopLossPrice || 0);
+    const tpNum = Number(s.takeProfitPrice || 0);
+
+    if (s.status === 'PENDING' && entryNum > 0) {
+      const distPct = Math.abs((primaryLtp - entryNum) / entryNum * 100);
+      return `
+        <div class="signal-live-telemetry">
+          <span>Live: <b class="text-cyan">${this.formatSignalPrice(primaryLtp, s.currencySymbol)}</b></span>
+          <span style="color:#fbbf24;">${distPct <= 0.15 ? '⚡ At Entry Zone' : `${distPct.toFixed(2)}% to Entry`}</span>
+        </div>`;
+    }
+
+    if (s.status === 'ACTIVE' && entryNum > 0 && slNum > 0 && tpNum > 0) {
+      const refEntry = (inDelta && !inWeb && Number(deltaPos?.entry_price) > 0)
+        ? Number(deltaPos.entry_price)
+        : (inWeb && Number(webPos?.entry) > 0 ? Number(webPos.entry) : entryNum);
+      const riskDist = Math.abs(refEntry - slNum);
+      const rewardDist = Math.abs(tpNum - refEntry);
+      const liveR = riskDist > 0 ? (isLong ? (primaryLtp - refEntry) / riskDist : (refEntry - primaryLtp) / riskDist) : 0;
+      const tpPct = rewardDist > 0 ? Math.max(0, Math.min(100, (isLong ? (primaryLtp - refEntry) / rewardDist : (refEntry - primaryLtp) / rewardDist) * 100)) : 0;
+      const isUp = liveR >= 0;
+
+      const rows = [];
+      if (inWeb || !inDelta) {
+        const webLabel = inWeb ? '🌐 Web Live:' : 'Live:';
+        const webPrice = webLtp > 0 ? webLtp : primaryLtp;
+        let webRight = `${isUp ? '+' : ''}${liveR.toFixed(2)}R ${isUp ? `(${Math.round(tpPct)}% to TP)` : '(Near SL)'}`;
+        let webUp = isUp;
+        if (inWeb && webPos && Number.isFinite(Number(webPos.unrealizedPnlUSD))) {
+          const wPnl = Number(webPos.unrealizedPnlUSD);
+          const wR = Number.isFinite(Number(webPos.unrealizedR)) ? Number(webPos.unrealizedR) : liveR;
+          webUp = wPnl >= 0;
+          webRight = `${wPnl >= 0 ? '+' : '-'}$${Math.abs(wPnl).toFixed(2)} (${wR >= 0 ? '+' : ''}${wR.toFixed(2)}R)`;
+        }
+        rows.push(`
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <span>${webLabel} <b class="text-cyan">${this.formatSignalPrice(webPrice, s.currencySymbol)}</b></span>
+            <span class="${webUp ? 'text-bullish' : 'text-bearish'}" style="font-weight:800;">${webRight}</span>
+          </div>`);
+      }
+
+      if (inDelta && deltaPos) {
+        const dMark = deltaMark > 0 ? deltaMark : primaryLtp;
+        const dPnl = Number(deltaPos.unrealized_pnl);
+        const dMargin = Number(deltaPos.margin);
+        const hasPnl = Number.isFinite(dPnl);
+        const dRoe = hasPnl && dMargin > 0 ? (100 * dPnl / dMargin) : null;
+        const dUp = hasPnl ? dPnl >= 0 : isUp;
+        const dRight = hasPnl
+          ? `${dPnl >= 0 ? '+' : '-'}$${Math.abs(dPnl).toFixed(4)}${dRoe !== null ? ` (${dRoe >= 0 ? '+' : ''}${dRoe.toFixed(1)}% ROE)` : ''}`
+          : `${isUp ? '+' : ''}${liveR.toFixed(2)}R`;
+        rows.push(`
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <span>⚡ Delta Mark: <b style="color:#fb923c;">${this.formatSignalPrice(dMark, '$')}</b></span>
+            <span class="${dUp ? 'text-bullish' : 'text-bearish'}" style="font-weight:800;">${dRight}</span>
+          </div>`);
+      }
+
+      return `
+        <div class="signal-live-telemetry" style="flex-direction:column; align-items:stretch; gap:5px;">
+          ${rows.join('')}
+          <div class="signal-tp-track">
+            <div class="signal-tp-fill" style="width:${tpPct.toFixed(1)}%; background:${isUp ? '#10b981' : '#f43f5e'};"></div>
+          </div>
+        </div>`;
+    }
+    return '';
+  }
+
+  updateSignalsLiveTelemetry() {
+    const grid = document.getElementById('signals_cards_grid');
+    if (!grid || this.currentSaaSPage !== 'signals') return;
+    const signals = this.callbacks.onGetSignals ? this.callbacks.onGetSignals('ALL') : [];
+    if (!signals.length) return;
+
+    const sigMap = new Map(signals.map(s => [s.id, s]));
+    const now = Date.now();
+    const cards = grid.querySelectorAll('.signal-card[data-id]');
+    cards.forEach(card => {
+      const id = card.getAttribute('data-id');
+      const s = sigMap.get(id);
+      if (!s || (s.status !== 'PENDING' && s.status !== 'ACTIVE')) return;
+
+      const liveVenues = this.callbacks.onGetSignalLiveVenues
+        ? this.callbacks.onGetSignalLiveVenues(s)
+        : { web: Boolean(s.inPortfolio), delta: false };
+
+      const slot = card.querySelector(`#live_slot_${CSS.escape(id)}`);
+      if (slot) {
+        const nextHtml = this._buildSignalTelemetryHtml(s, liveVenues);
+        if (slot.innerHTML !== nextHtml) slot.innerHTML = nextHtml;
+      }
+
+      if (s.status === 'PENDING') {
+        const remainingMs = Math.max(0, s.expiresAt - now);
+        const totalDurationMs = (s.validityMinutes || 45) * 60 * 1000;
+        const progressPct = Math.max(0, Math.min(100, (remainingMs / totalDurationMs) * 100));
+        const cdEl = card.querySelector(`#countdown_${CSS.escape(id)}`);
+        if (cdEl) {
+          if (remainingMs <= 0) {
+            cdEl.innerHTML = '<i class="ph-bold ph-hourglass"></i> 00m 00s (Expiring)';
+          } else {
+            const totalSec = Math.floor(remainingMs / 1000);
+            const m = Math.floor(totalSec / 60);
+            const sec = totalSec % 60;
+            cdEl.innerHTML = `<i class="ph-bold ph-hourglass"></i> ${String(m).padStart(2, '0')}m ${String(sec).padStart(2, '0')}s remaining`;
+          }
+          cdEl.classList.toggle('urgent', remainingMs < 5 * 60 * 1000);
+        }
+        const fillEl = card.querySelector(`#fill_${CSS.escape(id)}`);
+        if (fillEl) fillEl.style.width = `${progressPct.toFixed(1)}%`;
+      }
+    });
+  }
+
   renderSignalsPage() {
     const grid = document.getElementById('signals_cards_grid');
     if (!grid) return;
@@ -4176,39 +4304,8 @@ export class TerminalUI {
       const timeStr = issueDate.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true });
       const dateStr = issueDate.toLocaleDateString('en-US', { day: 'numeric', month: 'short', year: 'numeric' });
 
-      // Live market telemetry (LTP + distance to entry / floating R & TP progress)
-      const ltp = Number(this.callbacks.onGetAssetPrice?.(s.asset) || 0);
-      const entryNum = Number(s.entryPrice || 0);
-      const slNum = Number(s.stopLossPrice || 0);
-      const tpNum = Number(s.takeProfitPrice || 0);
-      let liveTelemetryHtml = '';
-      if (ltp > 0 && (s.status === 'PENDING' || s.status === 'ACTIVE')) {
-        const ltpStr = this.formatSignalPrice(ltp, s.currencySymbol);
-        if (s.status === 'PENDING' && entryNum > 0) {
-          const distPct = Math.abs((ltp - entryNum) / entryNum * 100);
-          liveTelemetryHtml = `
-            <div class="signal-live-telemetry">
-              <span>Live: <b class="text-cyan">${ltpStr}</b></span>
-              <span style="color:#fbbf24;">${distPct <= 0.15 ? '⚡ At Entry Zone' : `${distPct.toFixed(2)}% to Entry`}</span>
-            </div>`;
-        } else if (s.status === 'ACTIVE' && entryNum > 0 && slNum > 0 && tpNum > 0) {
-          const riskDist = Math.abs(entryNum - slNum);
-          const rewardDist = Math.abs(tpNum - entryNum);
-          const liveR = riskDist > 0 ? (isLong ? (ltp - entryNum) / riskDist : (entryNum - ltp) / riskDist) : 0;
-          const tpPct = rewardDist > 0 ? Math.max(0, Math.min(100, (isLong ? (ltp - entryNum) / rewardDist : (entryNum - ltp) / rewardDist) * 100)) : 0;
-          const isUp = liveR >= 0;
-          liveTelemetryHtml = `
-            <div class="signal-live-telemetry" style="flex-direction:column; align-items:stretch;">
-              <div style="display:flex; justify-content:space-between; align-items:center;">
-                <span>Live: <b class="text-cyan">${ltpStr}</b></span>
-                <span class="${isUp ? 'text-bullish' : 'text-bearish'}" style="font-weight:800;">${isUp ? '+' : ''}${liveR.toFixed(2)}R ${isUp ? `(${Math.round(tpPct)}% to TP)` : '(Near SL)'}</span>
-              </div>
-              <div class="signal-tp-track">
-                <div class="signal-tp-fill" style="width:${tpPct.toFixed(1)}%; background:${isUp ? '#10b981' : '#f43f5e'};"></div>
-              </div>
-            </div>`;
-        }
-      }
+      // Live market telemetry (LTP + Delta Mark + floating R & TP progress)
+      const liveTelemetryHtml = this._buildSignalTelemetryHtml(s, liveVenues);
 
       // Rationale list
       const rationaleHtml = (s.rationale || []).map(r => `
@@ -4245,7 +4342,7 @@ export class TerminalUI {
             </div>
           ` : ''}
 
-          ${liveTelemetryHtml}
+          <div class="signal-live-slot" id="live_slot_${s.id}">${liveTelemetryHtml}</div>
 
           <div class="signal-levels-grid">
             <div class="signal-level-box">

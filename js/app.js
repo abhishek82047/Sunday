@@ -179,6 +179,9 @@ export class App {
         } catch (e) { }
       },
       onSignalsPageOpen: () => {
+        if (typeof this.ensureSignalsRealtimeSync === 'function') {
+          this.ensureSignalsRealtimeSync();
+        }
         if (typeof this.refreshDeltaLivePositions === 'function') {
           this.refreshDeltaLivePositions(true).catch(() => { });
         }
@@ -890,6 +893,15 @@ export class App {
     // Feed price tick to Alpha Signal Engine for live limit fills, target hits, & stop losses
     if (this.signalEngine && data.asset && data.price) {
       this.signalEngine.onPriceTick(data.asset, data.price);
+    }
+
+    // Real-time Signals Desk telemetry refresh (throttled ~400ms)
+    if (this.ui?.currentSaaSPage === 'signals' && typeof this.ui.updateSignalsLiveTelemetry === 'function') {
+      const nowTick = Date.now();
+      if (!this._lastSignalsUiTickAt || (nowTick - this._lastSignalsUiTickAt >= 400)) {
+        this._lastSignalsUiTickAt = nowTick;
+        this.ui.updateSignalsLiveTelemetry();
+      }
     }
 
     if (data.asset === this.currentAsset) {
@@ -2441,22 +2453,97 @@ export class App {
     }
   }
 
+  ensureSignalsRealtimeSync() {
+    if (this._signalsRealtimeTimer || typeof setInterval === 'undefined') return;
+    this._signalsRealtimeTimer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (this.ui?.currentSaaSPage !== 'signals') {
+        if (this._deltaSignalsMarkSocket) {
+          try { this._deltaSignalsMarkSocket.close(); } catch { }
+          this._deltaSignalsMarkSocket = null;
+          this._deltaSignalsMarkKey = '';
+        }
+        return;
+      }
+      this.refreshDeltaLivePositions(false).catch(() => { });
+      this.ui?.updateSignalsLiveTelemetry?.();
+    }, 3000);
+  }
+
+  syncDeltaSignalsMarkStream(list = []) {
+    if (typeof WebSocket === 'undefined' || this.ui?.currentSaaSPage !== 'signals') return;
+    const symbols = list.map(p => 'MARK:' + p.product_symbol).sort();
+    const key = symbols.join(',');
+    if (key === this._deltaSignalsMarkKey && this._deltaSignalsMarkSocket && this._deltaSignalsMarkSocket.readyState < WebSocket.CLOSING) {
+      return;
+    }
+    try { this._deltaSignalsMarkSocket?.close(); } catch { }
+    this._deltaSignalsMarkSocket = null;
+    this._deltaSignalsMarkKey = key;
+    if (!key) return;
+
+    const socket = new WebSocket('wss://public-socket.india.delta.exchange');
+    this._deltaSignalsMarkSocket = socket;
+    socket.onopen = () => {
+      try {
+        socket.send(JSON.stringify({
+          type: 'subscribe',
+          payload: { channels: [{ name: 'mark_price', symbols }] }
+        }));
+      } catch { }
+    };
+    socket.onmessage = ({ data }) => {
+      if (socket !== this._deltaSignalsMarkSocket || this.ui?.currentSaaSPage !== 'signals') return;
+      let tick;
+      try { tick = JSON.parse(data); } catch { return; }
+      if (tick.type !== 'mark_price' || !(Number(tick.p) > 0)) return;
+      const pos = (this._deltaLivePositions || []).find(p => 'MARK:' + p.product_symbol === tick.sy);
+      if (!pos) return;
+      const newMark = Number(tick.p);
+      pos.mark_price = newMark;
+      const cv = Number(pos.product?.contract_value || 0);
+      const entry = Number(pos.entry_price || 0);
+      const size = Number(pos.size || 0);
+      if (cv > 0 && entry > 0 && size !== 0) {
+        pos.unrealized_pnl = (newMark - entry) * size * cv;
+      }
+      const nowTick = Date.now();
+      if (!this._lastDeltaSignalsTickAt || (nowTick - this._lastDeltaSignalsTickAt >= 350)) {
+        this._lastDeltaSignalsTickAt = nowTick;
+        this.ui?.updateSignalsLiveTelemetry?.();
+      }
+    };
+  }
+
   async refreshDeltaLivePositions(force = false) {
     const adapter = typeof window !== 'undefined' ? window.deltaIndiaAdapter : null;
     if (!adapter || typeof adapter.getPositions !== 'function') return this._deltaLivePositions || [];
     const now = Date.now();
-    if (!force && this._deltaLiveFetchedAt && (now - this._deltaLiveFetchedAt < 8000)) {
+    if (!force && this._deltaLiveFetchedAt && (now - this._deltaLiveFetchedAt < 3000)) {
       return this._deltaLivePositions || [];
     }
     if (this._fetchingDeltaLive) return this._deltaLivePositions || [];
     this._fetchingDeltaLive = true;
     try {
+      const prevSig = (this._deltaLivePositions || [])
+        .map(p => `${p.product_symbol}:${Number(p.size || 0) > 0 ? 'L' : 'S'}`)
+        .sort()
+        .join(',');
       const res = await adapter.getPositions();
       const rawList = Array.isArray(res) ? res : (Array.isArray(res?.positions) ? res.positions : []);
       this._deltaLivePositions = rawList.filter(p => Number(p.size || 0) !== 0);
       this._deltaLiveFetchedAt = Date.now();
+      this.syncDeltaSignalsMarkStream(this._deltaLivePositions);
+      const nextSig = this._deltaLivePositions
+        .map(p => `${p.product_symbol}:${Number(p.size || 0) > 0 ? 'L' : 'S'}`)
+        .sort()
+        .join(',');
       if (this.ui?.currentSaaSPage === 'signals') {
-        this.ui.renderSignalsPage();
+        if (prevSig !== nextSig || force) {
+          this.ui.renderSignalsPage();
+        } else {
+          this.ui.updateSignalsLiveTelemetry?.();
+        }
       }
     } catch {
       // Keep previous snapshot if offline / Delta not connected
@@ -2467,20 +2554,22 @@ export class App {
   }
 
   getSignalLiveVenues(sig) {
-    if (!sig) return { web: false, delta: false };
+    if (!sig) return { web: false, delta: false, webPos: null, deltaPos: null };
     const asset = String(sig.asset || '').toUpperCase();
     const dir = String(sig.direction || '').toUpperCase();
-    const web = Boolean(sig.inPortfolio) || (this.paperTrader?.openPositions || []).some(
+    const webPos = (this.paperTrader?.openPositions || []).find(
       p => String(p.asset || '').toUpperCase() === asset && (!dir || String(p.direction || '').toUpperCase() === dir)
-    );
-    const delta = (this._deltaLivePositions || []).some(p => {
+    ) || null;
+    const web = Boolean(sig.inPortfolio) || Boolean(webPos);
+    const deltaPos = (this._deltaLivePositions || []).find(p => {
       const size = Number(p.size || 0);
       if (size === 0) return false;
       const sym = String(p.product_symbol || '').replace(/USD$/i, '').toUpperCase();
       const pDir = size > 0 ? 'LONG' : 'SHORT';
       return sym === asset && (!dir || pDir === dir);
-    });
-    return { web, delta };
+    }) || null;
+    const delta = Boolean(deltaPos);
+    return { web, delta, webPos, deltaPos };
   }
 
   async enrichGenericSignalRationales() {
