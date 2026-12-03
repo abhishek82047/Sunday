@@ -5071,9 +5071,11 @@ export class TerminalUI {
 
       const hasOpenedAt = Boolean(trade.openedAt && Number.isFinite(new Date(trade.openedAt).getTime()));
       const openedMs = hasOpenedAt ? Math.min(closedMs, safeTradeTimeMs(trade.openedAt)) : null;
+      const diffMs = openedMs !== null ? (closedMs - openedMs) : null;
+      const hasDistinctClose = diffMs !== null && diffMs >= 1000;
       const entryTimeLabel = openedMs ? formatDateTime(openedMs) : '—';
-      const exitTimeLabel = formatDateTime(closedMs);
-      const durationLabel = openedMs ? formatDuration(closedMs - openedMs) : '—';
+      const exitTimeLabel = hasDistinctClose || !hasOpenedAt ? formatDateTime(closedMs) : '—';
+      const durationLabel = hasDistinctClose ? formatDuration(diffMs) : '—';
 
       let dividerHtml = '';
       if (tradeDateKey !== lastDateKey) {
@@ -5171,6 +5173,18 @@ export class TerminalUI {
           <div class="passbook-receipt-drawer">
             <div class="receipt-trade-meta-grid">
               <div class="receipt-meta-cell">
+                <span class="meta-lbl">Entry Price</span>
+                <span class="meta-val">${trade.entry ? this.formatPrice(trade.entry, '$') : '—'}</span>
+              </div>
+              <div class="receipt-meta-cell">
+                <span class="meta-lbl">Exit Price</span>
+                <span class="meta-val">${trade.exitPrice || trade.entry ? this.formatPrice(trade.exitPrice || trade.entry, '$') : '—'}</span>
+              </div>
+              <div class="receipt-meta-cell">
+                <span class="meta-lbl">Position Size</span>
+                <span class="meta-val">${Number(trade.positionSize || 0) > 0 ? `${Number(trade.positionSize).toLocaleString(undefined, { maximumFractionDigits: 4 })} ${trade.asset}` : '—'}</span>
+              </div>
+              <div class="receipt-meta-cell">
                 <span class="meta-lbl">Entry Time</span>
                 <span class="meta-val">${entryTimeLabel}</span>
               </div>
@@ -5183,10 +5197,6 @@ export class TerminalUI {
                 <span class="meta-val">${durationLabel}</span>
               </div>
               <div class="receipt-meta-cell">
-                <span class="meta-lbl">Position Size</span>
-                <span class="meta-val">${Number(trade.positionSize || 0) > 0 ? `${Number(trade.positionSize).toLocaleString(undefined, { maximumFractionDigits: 4 })} ${trade.asset}` : '—'}</span>
-              </div>
-              <div class="receipt-meta-cell">
                 <span class="meta-lbl">Margin / Lev</span>
                 <span class="meta-val">${Number(trade.marginUSD || trade.riskUSD || 0) > 0 ? this.formatMoney(Number(trade.marginUSD || trade.riskUSD), { locale: false }) : '—'} • ${trade.leverage || 20}x</span>
               </div>
@@ -5194,15 +5204,15 @@ export class TerminalUI {
                 <span class="meta-lbl">R-Multiple</span>
                 <span class="meta-val ${Number(trade.rMultiple || 0) > 0 ? 'text-bullish' : Number(trade.rMultiple || 0) < 0 ? 'text-bearish' : ''}">${Number(trade.rMultiple || 0) >= 0 ? '+' : ''}${Number(trade.rMultiple || 0).toFixed(2)}R</span>
               </div>
+              <div class="receipt-meta-cell">
+                <span class="meta-lbl">Exit Trigger</span>
+                <span class="meta-val">${reasonLabel}</span>
+              </div>
               ${trade.stopLoss || trade.target ? `
               <div class="receipt-meta-cell receipt-meta-wide">
                 <span class="meta-lbl">SL / Target Levels</span>
                 <span class="meta-val">${trade.stopLoss ? `SL ${this.formatPrice(trade.stopLoss, '$')}` : 'SL —'} &nbsp;•&nbsp; ${trade.target ? `TP ${this.formatPrice(trade.target, '$')}` : 'TP —'}</span>
               </div>` : ''}
-              <div class="receipt-meta-cell">
-                <span class="meta-lbl">Exit Trigger</span>
-                <span class="meta-val">${reasonLabel}</span>
-              </div>
             </div>
 
             <div class="receipt-title-row">

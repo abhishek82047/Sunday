@@ -703,7 +703,10 @@ export class App {
         }
         const nowMs = Date.now();
         const rawOpenedAt = parsedMeta.openedAt || (ct.created_at ? new Date(ct.created_at).getTime() : nowMs);
-        const rawClosedAt = parsedMeta.closedAt || (ct.created_at ? new Date(ct.created_at).getTime() : nowMs);
+        const rawClosedAt = parsedMeta.closedAt
+          || (ct.closed_at ? new Date(ct.closed_at).getTime() : null)
+          || (ct.updated_at && ct.updated_at !== ct.created_at ? new Date(ct.updated_at).getTime() : null)
+          || (ct.created_at ? new Date(ct.created_at).getTime() : nowMs);
         const openedAtTime = Math.min(nowMs, Number(rawOpenedAt) || nowMs);
         const closedAtTime = Math.min(nowMs, Number(rawClosedAt) || nowMs);
 
