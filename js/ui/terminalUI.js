@@ -122,18 +122,25 @@ export class TerminalUI {
   }
 
   syncCurrencyToggleUI() {
-    const btn = document.getElementById('saas_currency_toggle_btn');
-    if (!btn) return;
     const isInr = this.isINR();
-    btn.classList.toggle('is-inr', isInr);
-    const badge = document.getElementById('saas_curr_badge');
-    const title = document.getElementById('saas_curr_title');
-    const sub = document.getElementById('saas_curr_sub');
-    const pill = document.getElementById('saas_curr_pill');
-    if (badge) badge.textContent = isInr ? '₹' : '$';
-    if (title) title.textContent = isInr ? 'Currency: INR' : 'Currency: USD';
-    if (sub) sub.textContent = isInr ? '1 USD = ₹85 • Tap for USD' : 'Tap for INR (₹85)';
-    if (pill) pill.textContent = isInr ? 'INR' : 'USD';
+    const btn = document.getElementById('saas_currency_toggle_btn');
+    if (btn) {
+      btn.classList.toggle('is-inr', isInr);
+      const badge = document.getElementById('saas_curr_badge');
+      const title = document.getElementById('saas_curr_title');
+      const sub = document.getElementById('saas_curr_sub');
+      const pill = document.getElementById('saas_curr_pill');
+      if (badge) badge.textContent = isInr ? '₹' : '$';
+      if (title) title.textContent = isInr ? 'Currency: INR' : 'Currency: USD';
+      if (sub) sub.textContent = isInr ? '1 USD = ₹85 • Tap for USD' : 'Tap for INR (₹85)';
+      if (pill) pill.textContent = isInr ? 'INR' : 'USD';
+    }
+
+    const dBadge = document.getElementById('d_currency_badge');
+    if (dBadge) {
+      dBadge.textContent = isInr ? 'INR (₹)' : 'USD ($)';
+      dBadge.classList.toggle('active', isInr);
+    }
   }
 
   setDisplayCurrency(nextCurrency) {
@@ -1128,6 +1135,14 @@ export class TerminalUI {
     const currencyToggleBtn = document.getElementById('saas_currency_toggle_btn');
     if (currencyToggleBtn) {
       currencyToggleBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.setDisplayCurrency(this.isINR() ? 'USD' : 'INR');
+      });
+    }
+
+    const mobileCurrencyToggleBtn = document.getElementById('d_toggle_currency');
+    if (mobileCurrencyToggleBtn) {
+      mobileCurrencyToggleBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         this.setDisplayCurrency(this.isINR() ? 'USD' : 'INR');
       });
