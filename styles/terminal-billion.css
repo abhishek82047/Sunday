@@ -387,8 +387,15 @@ html, body {
 .saas-sidebar-dock.collapsed:not(:hover):not(.hover-active) .saas-sidebar .saas-nav-badge,
 .saas-sidebar-dock.collapsed:not(:hover):not(.hover-active) .saas-sidebar .saas-nav-section-title,
 .saas-sidebar-dock.collapsed:not(:hover):not(.hover-active) .saas-sidebar .saas-footer-equity-card,
-.saas-sidebar-dock.collapsed:not(:hover):not(.hover-active) .saas-sidebar .saas-footer-user-meta {
+.saas-sidebar-dock.collapsed:not(:hover):not(.hover-active) .saas-sidebar .saas-footer-user-meta,
+.saas-sidebar-dock.collapsed:not(:hover):not(.hover-active) .saas-sidebar .saas-curr-text,
+.saas-sidebar-dock.collapsed:not(:hover):not(.hover-active) .saas-sidebar .saas-curr-pill {
   display: none !important;
+}
+
+.saas-sidebar-dock.collapsed:not(:hover):not(.hover-active) .saas-sidebar .saas-currency-toggle {
+  justify-content: center !important;
+  padding: 8px 0 !important;
 }
 
 .saas-sidebar-dock.collapsed:not(:hover):not(.hover-active) .saas-sidebar .saas-footer-user-row {
@@ -456,6 +463,24 @@ html, body {
 .saas-sidebar-dock.collapsed.hover-active .saas-sidebar .saas-footer-user-meta {
   display: flex !important;
   animation: modalFadeIn 0.2s cubic-bezier(0.16, 1, 0.3, 1) !important;
+}
+
+.saas-sidebar-dock.collapsed:hover .saas-sidebar .saas-curr-text,
+.saas-sidebar-dock.collapsed.hover-active .saas-sidebar .saas-curr-text {
+  display: flex !important;
+  animation: modalFadeIn 0.2s cubic-bezier(0.16, 1, 0.3, 1) !important;
+}
+
+.saas-sidebar-dock.collapsed:hover .saas-sidebar .saas-curr-pill,
+.saas-sidebar-dock.collapsed.hover-active .saas-sidebar .saas-curr-pill {
+  display: inline-flex !important;
+  animation: modalFadeIn 0.2s cubic-bezier(0.16, 1, 0.3, 1) !important;
+}
+
+.saas-sidebar-dock.collapsed:hover .saas-sidebar .saas-currency-toggle,
+.saas-sidebar-dock.collapsed.hover-active .saas-sidebar .saas-currency-toggle {
+  justify-content: space-between !important;
+  padding: 8px 12px !important;
 }
 
 .saas-sidebar-dock.collapsed:hover .saas-sidebar .saas-footer-user-row,
@@ -548,6 +573,90 @@ html, body {
   display: flex !important;
   flex-direction: column !important;
   gap: 10px !important;
+}
+
+.saas-currency-toggle {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 10px !important;
+  width: 100% !important;
+  padding: 8px 12px !important;
+  background: rgba(18, 22, 34, 0.72) !important;
+  border: 1px solid rgba(56, 189, 248, 0.22) !important;
+  border-radius: 12px !important;
+  color: #e2e8f0 !important;
+  cursor: pointer !important;
+  transition: all 0.18s ease !important;
+}
+
+.saas-currency-toggle:hover {
+  border-color: rgba(56, 189, 248, 0.55) !important;
+  background: rgba(30, 41, 59, 0.85) !important;
+}
+
+.saas-currency-toggle.is-inr {
+  border-color: rgba(16, 185, 129, 0.45) !important;
+  background: rgba(16, 185, 129, 0.1) !important;
+}
+
+.saas-curr-badge {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  width: 28px !important;
+  height: 28px !important;
+  border-radius: 8px !important;
+  background: rgba(56, 189, 248, 0.16) !important;
+  color: #38bdf8 !important;
+  font-family: var(--font-mono) !important;
+  font-size: 0.85rem !important;
+  font-weight: 800 !important;
+  flex-shrink: 0 !important;
+}
+
+.saas-currency-toggle.is-inr .saas-curr-badge {
+  background: rgba(16, 185, 129, 0.18) !important;
+  color: #10b981 !important;
+}
+
+.saas-curr-text {
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: flex-start !important;
+  min-width: 0 !important;
+  flex: 1 !important;
+}
+
+.saas-curr-title {
+  font-size: 0.74rem !important;
+  font-weight: 700 !important;
+  color: #f8fafc !important;
+  line-height: 1.2 !important;
+}
+
+.saas-curr-sub {
+  font-size: 0.62rem !important;
+  color: #94a3b8 !important;
+  line-height: 1.2 !important;
+}
+
+.saas-curr-pill {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  padding: 2px 8px !important;
+  border-radius: 999px !important;
+  font-family: var(--font-mono) !important;
+  font-size: 0.66rem !important;
+  font-weight: 800 !important;
+  background: rgba(56, 189, 248, 0.2) !important;
+  color: #38bdf8 !important;
+}
+
+.saas-currency-toggle.is-inr .saas-curr-pill {
+  background: rgba(16, 185, 129, 0.22) !important;
+  color: #10b981 !important;
 }
 
 .saas-footer-equity-card {
