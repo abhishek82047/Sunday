@@ -437,16 +437,13 @@ export class PaperTrader {
       }
 
       if (hitStop) {
-        const exitTime = this.estimateHistoricalCrossTime(pos, livePrice, pos.stopLoss);
-        const closed = this.closePosition(pos.id, 'LOSS', pos.stopLoss, exitTime);
+        const closed = this.closePosition(pos.id, 'LOSS', pos.stopLoss, Date.now());
         closedList.push({ pos: closed || pos, result: 'LOSS', price: pos.stopLoss });
       } else if (hitTarget) {
-        const exitTime = this.estimateHistoricalCrossTime(pos, livePrice, pos.target);
-        const closed = this.closePosition(pos.id, 'WIN', pos.target, exitTime);
+        const closed = this.closePosition(pos.id, 'WIN', pos.target, Date.now());
         closedList.push({ pos: closed || pos, result: 'WIN', price: pos.target });
       } else if (hitLiquidation) {
-        const exitTime = this.estimateHistoricalCrossTime(pos, livePrice, pos.liquidationPrice);
-        const closed = this.closePosition(pos.id, 'LIQUIDATED', pos.liquidationPrice, exitTime);
+        const closed = this.closePosition(pos.id, 'LIQUIDATED', pos.liquidationPrice, Date.now());
         closedList.push({ pos: closed || pos, result: 'LIQUIDATED', price: pos.liquidationPrice });
       }
     });
@@ -565,7 +562,11 @@ export class PaperTrader {
       pnlUSD, // Net Realized Settled PnL
       postTradeBalance,
       rMultiple,
-      closedAt: exitTimestamp !== null ? exitTimestamp : Date.now()
+      closedAt: (() => {
+        const now = Date.now();
+        const raw = exitTimestamp !== null ? Number(exitTimestamp) : now;
+        return Number.isFinite(raw) ? Math.min(now, raw) : now;
+      })()
     };
 
     this.balance = postTradeBalance;
@@ -576,16 +577,14 @@ export class PaperTrader {
   }
 
   /**
-   * Deterministic historical trigger time along the trade timeline
-   * Guarantees that across multiple browsers (Chrome, Edge, etc.), identical trades ALWAYS
-   * resolve with the EXACT same timestamp down to the second, eliminating client-launch drift.
+   * Deterministic historical trigger time along the trade timeline (used only as downtime fallback)
+   * Capped at Date.now() so a trade can never be stamped with a future timestamp.
    */
   estimateHistoricalCrossTime(pos, currentPrice, triggerPrice) {
-    const openedAt = Number(pos.openedAt) || (Date.now() - 3600000);
-    // Fixed canonical 5M pullback trade duration (28 minutes)
-    // NEVER computed relative to client Date.now() to prevent multi-browser divergence
+    const now = Date.now();
+    const openedAt = Number(pos.openedAt) || (now - 3600000);
     const canonicalTradeDuration = 28 * 60 * 1000;
-    return openedAt + canonicalTradeDuration;
+    return Math.min(now, Math.max(openedAt, openedAt + canonicalTradeDuration));
   }
 
   /**

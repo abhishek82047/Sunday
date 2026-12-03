@@ -701,8 +701,11 @@ export class App {
         if (ct.strategy) {
           try { parsedMeta = JSON.parse(ct.strategy); } catch (e) { }
         }
-        const openedAtTime = parsedMeta.openedAt || (ct.created_at ? new Date(ct.created_at).getTime() : Date.now());
-        const closedAtTime = parsedMeta.closedAt || (ct.created_at ? new Date(ct.created_at).getTime() : Date.now());
+        const nowMs = Date.now();
+        const rawOpenedAt = parsedMeta.openedAt || (ct.created_at ? new Date(ct.created_at).getTime() : nowMs);
+        const rawClosedAt = parsedMeta.closedAt || (ct.created_at ? new Date(ct.created_at).getTime() : nowMs);
+        const openedAtTime = Math.min(nowMs, Number(rawOpenedAt) || nowMs);
+        const closedAtTime = Math.min(nowMs, Number(rawClosedAt) || nowMs);
 
         if (!existsClosed) {
           this.paperTrader.trades.unshift({
@@ -748,8 +751,8 @@ export class App {
             existsClosed.result = ct.result;
             changed = true;
           }
-          if (parsedMeta.closedAt && existsClosed.closedAt !== parsedMeta.closedAt) {
-            existsClosed.closedAt = parsedMeta.closedAt;
+          if (parsedMeta.closedAt && existsClosed.closedAt !== closedAtTime) {
+            existsClosed.closedAt = closedAtTime;
             changed = true;
           }
           if (ct.exit_price && existsClosed.exitPrice !== Number(ct.exit_price)) {

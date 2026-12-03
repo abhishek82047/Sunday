@@ -4933,14 +4933,41 @@ export class TerminalUI {
     const yesterdayDateKey = `${yesterday.getFullYear()}-${yesterday.getMonth()}-${yesterday.getDate()}`;
 
     // Pre-calculate daily totals for day divider badges
+    const nowMs = Date.now();
+    const safeTradeTimeMs = (raw) => {
+      const parsed = raw ? new Date(raw).getTime() : nowMs;
+      return Number.isFinite(parsed) && parsed > 0 ? Math.min(nowMs, parsed) : nowMs;
+    };
+
     const dayTotals = {};
     filteredTrades.forEach(trade => {
-      const d = new Date(trade.closedAt || trade.openedAt || Date.now());
+      const d = new Date(safeTradeTimeMs(trade.closedAt || trade.openedAt));
       const dk = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
       if (!dayTotals[dk]) dayTotals[dk] = { pnl: 0, count: 0 };
       dayTotals[dk].pnl += Number(trade.pnlUSD || 0);
       dayTotals[dk].count += 1;
     });
+
+    const formatDuration = (ms) => {
+      if (!Number.isFinite(ms) || ms < 0) return '—';
+      const totalSec = Math.floor(ms / 1000);
+      if (totalSec < 60) return `${totalSec}s`;
+      const mins = Math.floor(totalSec / 60);
+      if (mins < 60) return `${mins}m`;
+      const hrs = Math.floor(mins / 60);
+      const remMins = mins % 60;
+      if (hrs < 24) return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
+      const days = Math.floor(hrs / 24);
+      const remHrs = hrs % 24;
+      return remHrs > 0 ? `${days}d ${remHrs}h` : `${days}d`;
+    };
+
+    const formatDateTime = (ts) => {
+      const d = new Date(ts);
+      const dayPart = d.toLocaleDateString('en-US', { day: '2-digit', month: 'short' });
+      const timePart = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      return `${dayPart}, ${timePart}`;
+    };
 
     feedContainer.innerHTML = filteredTrades.map((trade, idx) => {
       const seqNum = filteredTrades.length - idx;
@@ -4950,10 +4977,17 @@ export class TerminalUI {
       const typeClass = isNetProfit ? 'profit' : isLoss ? 'loss' : 'breakeven';
       const icon = typeClass === 'profit' ? 'ph-arrow-down-left' : typeClass === 'loss' ? 'ph-arrow-up-right' : 'ph-arrows-left-right';
       
-      const dateObj = new Date(trade.closedAt || trade.openedAt || Date.now());
+      const closedMs = safeTradeTimeMs(trade.closedAt || trade.openedAt);
+      const dateObj = new Date(closedMs);
       const dateFormatted = dateObj.toLocaleDateString('en-US', { day: '2-digit', month: 'short', year: 'numeric' });
       const timeFormatted = dateObj.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
       const tradeDateKey = `${dateObj.getFullYear()}-${dateObj.getMonth()}-${dateObj.getDate()}`;
+
+      const hasOpenedAt = Boolean(trade.openedAt && Number.isFinite(new Date(trade.openedAt).getTime()));
+      const openedMs = hasOpenedAt ? Math.min(closedMs, safeTradeTimeMs(trade.openedAt)) : null;
+      const entryTimeLabel = openedMs ? formatDateTime(openedMs) : '—';
+      const exitTimeLabel = formatDateTime(closedMs);
+      const durationLabel = openedMs ? formatDuration(closedMs - openedMs) : '—';
 
       let dividerHtml = '';
       if (tradeDateKey !== lastDateKey) {
@@ -5053,6 +5087,42 @@ export class TerminalUI {
 
           <!-- Expandable Itemized Tax & Charges Receipt Drawer -->
           <div class="passbook-receipt-drawer">
+            <div class="receipt-trade-meta-grid">
+              <div class="receipt-meta-cell">
+                <span class="meta-lbl">Entry Time</span>
+                <span class="meta-val">${entryTimeLabel}</span>
+              </div>
+              <div class="receipt-meta-cell">
+                <span class="meta-lbl">Exit Time</span>
+                <span class="meta-val">${exitTimeLabel}</span>
+              </div>
+              <div class="receipt-meta-cell">
+                <span class="meta-lbl">Hold Duration</span>
+                <span class="meta-val">${durationLabel}</span>
+              </div>
+              <div class="receipt-meta-cell">
+                <span class="meta-lbl">Position Size</span>
+                <span class="meta-val">${Number(trade.positionSize || 0) > 0 ? `${Number(trade.positionSize).toLocaleString(undefined, { maximumFractionDigits: 4 })} ${trade.asset}` : '—'}</span>
+              </div>
+              <div class="receipt-meta-cell">
+                <span class="meta-lbl">Margin / Lev</span>
+                <span class="meta-val">${Number(trade.marginUSD || trade.riskUSD || 0) > 0 ? `$${Number(trade.marginUSD || trade.riskUSD).toFixed(2)}` : '—'} • ${trade.leverage || 20}x</span>
+              </div>
+              <div class="receipt-meta-cell">
+                <span class="meta-lbl">R-Multiple</span>
+                <span class="meta-val ${Number(trade.rMultiple || 0) > 0 ? 'text-bullish' : Number(trade.rMultiple || 0) < 0 ? 'text-bearish' : ''}">${Number(trade.rMultiple || 0) >= 0 ? '+' : ''}${Number(trade.rMultiple || 0).toFixed(2)}R</span>
+              </div>
+              ${trade.stopLoss || trade.target ? `
+              <div class="receipt-meta-cell receipt-meta-wide">
+                <span class="meta-lbl">SL / Target Levels</span>
+                <span class="meta-val">${trade.stopLoss ? `SL ${this.formatPrice(trade.stopLoss, '$')}` : 'SL —'} &nbsp;•&nbsp; ${trade.target ? `TP ${this.formatPrice(trade.target, '$')}` : 'TP —'}</span>
+              </div>` : ''}
+              <div class="receipt-meta-cell">
+                <span class="meta-lbl">Exit Trigger</span>
+                <span class="meta-val">${reasonLabel}</span>
+              </div>
+            </div>
+
             <div class="receipt-title-row">
               <span>Delta Exchange India Tax Invoice</span>
               <span>Ref: #${(trade.id || '').substring(0, 8).toUpperCase()}</span>
