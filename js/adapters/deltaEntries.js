@@ -1,3 +1,4 @@
+import { parseDeltaTimestamp } from './deltaLedger.js';
 import { createHash } from 'node:crypto';
 
 export class DeltaEntries {
@@ -118,13 +119,30 @@ export class DeltaEntries {
       side: long ? 'buy' : 'sell', size, order_type: 'market_order',
       bracket_stop_loss_price: slStr, bracket_take_profit_price: tpStr });
     if (!placed.result?.id) throw new Error('Delta order acknowledgement unavailable');
-    const executedPrice = Number(placed.result?.average_fill_price) || price;
-    const executedSize = +(size * unit).toFixed(8);
+    // Acceptance can precede matching. A failed read must never retry the order.
+    let fills = [];
+    try {
+      const history = await request('GET', '/v2/fills?product_ids=' + product.id + '&page_size=100');
+      const seen = new Set();
+      fills = (history.result || []).filter(f => {
+        if (String(f.order_id) !== String(placed.result.id) || String(f.product_id) !== String(product.id) ||
+            !f.id || seen.has(f.id) || !(Number(f.price) > 0 && Number(f.size) > 0 && parseDeltaTimestamp(f.created_at))) return false;
+        seen.add(f.id);
+        return true;
+      });
+    } catch (error) {
+      console.warn('[DeltaEntries] Accepted order awaiting fill history:', placed.result.id);
+    }
+    const contracts = fills.reduce((sum, f) => sum + Number(f.size), 0);
+    const executedPrice = contracts ? fills.reduce((sum, f) => sum + Number(f.price) * Number(f.size), 0) / contracts : null;
+    const executedSize = contracts * unit;
     const executedNotional = +(executedSize * executedPrice).toFixed(2);
     const executedMargin = +(executedNotional / leverage).toFixed(2);
     return {
       order: placed.result,
       usedSlots: occupied.size + 1,
+      fillComplete: contracts === size,
+      executedAt: fills.length ? Math.min(...fills.map(f => parseDeltaTimestamp(f.created_at))) : null,
       executedSize,
       executedPrice,
       executedNotional,

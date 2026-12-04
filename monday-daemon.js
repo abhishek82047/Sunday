@@ -1164,8 +1164,6 @@ class MondayAutoPilotDaemon {
           acct.route = route;
 
           let executedAny = false;
-          let deltaAccepted = false;
-          let deltaAlreadyHas = false;
           let deltaSkipReason = '';
           let deltaFill = null;
           const deltaAttempted = permitsVenue(route, 'delta') && acct.deltaApiKey && acct.deltaApiSecret;
@@ -1198,8 +1196,9 @@ class MondayAutoPilotDaemon {
 
               if (result?.order?.id) {
                 executedAny = true;
-                deltaAccepted = true;
                 deltaFill = {
+                  complete: result.fillComplete,
+                  openedAt: result.executedAt,
                   price: Number(result.executedPrice) || 0,
                   size: Number(result.executedSize) || 0,
                   notional: Number(result.executedNotional) || 0,
@@ -1207,10 +1206,9 @@ class MondayAutoPilotDaemon {
                 };
                 this.cloudStatus.lastCloudExecutionAt = new Date().toISOString();
                 this.cloudStatus.lastDeltaSkipReason = null;
-                this.log(`⚡ [24/7 CLOUD DELTA] ${acct.userId.slice(0, 8)} ${asset} ${dir} @ $${livePrice} | Margin: $${s.marginUSD} @ ${s.leverage}x | Order: ${result.order.id}`, 'SUCCESS');
+                this.log(`⚡ [24/7 CLOUD DELTA] ${acct.userId.slice(0, 8)} ${asset} ${dir} | Fill: ${result.executedPrice ?? 'awaiting exchange'} | Margin: $${s.marginUSD} @ ${s.leverage}x | Order: ${result.order.id}`, 'SUCCESS');
               } else if (result?.skipped) {
                 deltaSkipReason = result.skipped;
-                if (result.skipped === 'Existing Delta exposure') deltaAlreadyHas = true;
                 this.cloudStatus.lastDeltaSkipReason = `${asset}: ${result.skipped}`;
                 this.log(`[24/7 Cloud Delta] Skipped ${acct.userId.slice(0, 8)} ${asset}: ${result.skipped}`, 'INFO');
               }
@@ -1223,7 +1221,7 @@ class MondayAutoPilotDaemon {
 
           // 2. Website Paper Desk 24/7 Cloud Execution (reconciled against live Supabase before entry)
           // In BOTH mode, Website only enters if Delta also accepted (or already holds) the same coin
-          const canMirrorWebsite = route !== 'both' || !deltaAttempted || deltaAccepted || deltaAlreadyHas;
+          const canMirrorWebsite = route !== 'both' || deltaFill?.complete === true;
           if (permitsVenue(route, 'website') && !canMirrorWebsite) {
             this.log(`[24/7 Cloud Sync] Skipping Website ${asset} in BOTH mode (Delta skipped: ${deltaSkipReason || 'unavailable'})`, 'INFO');
           }
@@ -1258,6 +1256,7 @@ class MondayAutoPilotDaemon {
                     market: 'Crypto'
                   });
                   const trade = trader.executePaperTrade({
+                    openedAt: deltaFill?.openedAt,
                     asset,
                     market: 'Crypto',
                     direction: dir,
@@ -1726,24 +1725,35 @@ class MondayAutoPilotDaemon {
             }
 
             if (req.url === '/api/delta/history') {
-              const fills = [];
+              this.deltaHistoryCache ??= new Map();
+              const saved = this.deltaHistoryCache.get(user.id);
+              const previous = saved?.apiKey === apiKey ? saved : null;
+              const endTime = Date.now() * 1000;
+              const range = '&end_time=' + endTime + (previous ? '&start_time=' + Math.max(0, previous.endTime - 60000000) : '');
+              const byId = new Map(previous?.fills || []);
               let cursor = '';
               const seen = new Set();
-              for (let page = 0; page < 10; page++) {
+              while (true) {
                 const pageData = await this.deltaIndiaRequest(
                   'GET',
-                  '/v2/fills?page_size=100' + (cursor ? '&after=' + encodeURIComponent(cursor) : ''),
+                  '/v2/fills?contract_types=perpetual_futures&page_size=100' + range + (cursor ? '&after=' + encodeURIComponent(cursor) : ''),
                   apiKey,
                   apiSecret
                 );
                 const list = Array.isArray(pageData?.result) ? pageData.result : [];
-                fills.push(...list);
+                if (!Array.isArray(pageData?.result)) throw new Error("Delta fill history unavailable");
+                for (const fill of list) if (fill.id) byId.set(String(fill.id), fill);
                 const nextCursor = pageData?.meta?.after;
-                if (!nextCursor || seen.has(nextCursor) || list.length === 0) break;
+                if (!nextCursor || list.length === 0) break;
+                if (seen.has(nextCursor)) throw new Error("Delta fill history pagination stalled");
                 seen.add(nextCursor);
                 cursor = nextCursor;
               }
 
+              const fills = Array.from(byId.values());
+              if (endTime >= (this.deltaHistoryCache.get(user.id)?.endTime || 0)) {
+                this.deltaHistoryCache.set(user.id, { apiKey, endTime, fills: byId });
+              }
               const [balRes, posRes, ordRes, prodRes] = await Promise.allSettled([
                 this.deltaIndiaRequest('GET', '/v2/wallet/balances', apiKey, apiSecret),
                 this.deltaIndiaRequest('GET', '/v2/positions/margined', apiKey, apiSecret),
@@ -1758,7 +1768,7 @@ class MondayAutoPilotDaemon {
               const cachedProducts = this.deltaEntries?.products ? Array.from(this.deltaEntries.products.values()) : [];
               const cachedAcctLev = this.cloudAccounts.get(user.id)?.settings?.leverage || settings?.default_leverage || 20;
 
-              const { trades, walletBalance } = reconstructDeltaTrades({
+              const { trades, walletBalance, incomplete } = reconstructDeltaTrades({
                 fills,
                 orders,
                 products: [...fetchedProducts, ...cachedProducts],
@@ -1768,7 +1778,7 @@ class MondayAutoPilotDaemon {
               });
 
               res.writeHead(200, { 'Content-Type': 'application/json' });
-              res.end(JSON.stringify({ success: true, fills, trades, walletBalance }));
+              res.end(JSON.stringify({ success: true, trades, walletBalance, incomplete }));
               return;
             }
 

@@ -16,6 +16,7 @@ function exchange({ available = 400, positions = [], pending = [], contractValue
       symbol, contract_type: 'perpetual_futures', settling_asset: { symbol: 'USD' },
       notional_type: 'vanilla', state: 'live', id: 1, contract_value: contractValue, tick_size: 0.1, taker_commission_rate: 0.0005 })) };
     if (path.includes('/tickers/')) return { result: { quotes: { best_ask: 100, best_bid: 99 } } };
+    if (path.startsWith('/v2/fills?')) return { result: [] };
     assert.equal(method, 'POST');
     assert.equal(path, '/v2/orders');
     placed.push(body);
@@ -60,4 +61,20 @@ test('larger baskets skip unlisted symbols and continue to a listed contract', a
     assert.equal(ex.placed.length, 0);
     assert.ok((await service.submit('u', { ...entry, maxTrades }, ex.request)).order.id);
   }
+});
+
+test('acknowledgement waits for matching exchange fills and never substitutes the quote', async () => {
+  const pending = await new DeltaEntries().submit('u', entry, exchange().request);
+  assert.equal(pending.fillComplete, false);
+  assert.equal(pending.executedPrice, null);
+  const ex = exchange();
+  const filled = await new DeltaEntries().submit('u', entry, (method, path, body) => {
+    if (!path.startsWith('/v2/fills?')) return ex.request(method, path, body);
+    const f = { id: 'a', order_id: 1, product_id: 1, created_at: '2026-01-01T00:00:00Z', price: 101, size: 99 };
+    return { result: [f, f, { ...f, id: 'b', order_id: 2, price: 110 }] };
+  });
+  assert.equal(filled.executedPrice, 101);
+  assert.equal(filled.executedAt, Date.parse('2026-01-01T00:00:00Z'));
+  assert.equal(filled.fillComplete, true);
+  assert.equal(ex.placed.length, 1);
 });

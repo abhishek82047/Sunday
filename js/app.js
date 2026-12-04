@@ -2071,17 +2071,17 @@ export class App {
           executedPos = response.order;
           deltaSlots = response.usedSlots;
           deltaFill = {
+            openedAt: response.executedAt,
             price: Number(response.executedPrice) || 0,
             size: Number(response.executedSize) || 0,
             notional: Number(response.executedNotional) || 0,
             margin: Number(response.executedMargin) || 0
           };
-          deltaMirroredOk = true;
+          deltaMirroredOk = response.fillComplete === true;
           this.lastDeltaCapacityReason = null;
           window.dispatchEvent(new Event('delta-position-change'));
           this.ui.showToast('Delta Auto-Pilot', asset + ' order accepted (' + response.order.id + ')', 'success');
         } else if (response.skipped) {
-          if (response.skipped === 'Existing Delta exposure') deltaMirroredOk = true;
           console.info(`[Delta Auto-Pilot] Skipped ${asset}: ${response.skipped}`);
           if (response.capacity && this.lastDeltaCapacityReason !== response.skipped) {
             this.ui.showToast('Delta Auto-Pilot', response.skipped, 'info');
@@ -2112,6 +2112,7 @@ export class App {
         if (venue === 'both' && deltaFill && deltaFill.price > 0 && deltaFill.size > 0) {
           const slDist = Math.abs(deltaFill.price - orderPacket.stopLoss);
           orderPacket.entry = deltaFill.price;
+          orderPacket.openedAt = deltaFill.openedAt;
           orderPacket.positionSize = deltaFill.size;
           if (deltaFill.notional > 0) orderPacket.notionalUSD = deltaFill.notional;
           if (deltaFill.margin > 0) orderPacket.marginUSD = deltaFill.margin;
@@ -2132,9 +2133,11 @@ export class App {
     // Lock setup fingerprint immediately so this exact setup cannot be re-entered
     this.markSetupExhausted(asset, direction, rawEntry, target);
 
+    if (venue !== 'website' && !deltaFill?.size) return;
+    const displayedEntry = deltaFill?.price || entry;
     // Voice announcement
     this.voiceAssistant.speak(
-      `Auto-Pilot Execution: ${asset} ${direction} position automatically enter kar di gayi hai at ${currSym}${entry} with strict 1:${rr} Risk Reward.`
+      `Auto-Pilot Execution: ${asset} ${direction} position automatically enter kar di gayi hai at ${currSym}${displayedEntry} with strict 1:${rr} Risk Reward.`
     );
 
     // Transparent Chain-of-Thought Decision Card in Chat
@@ -2142,7 +2145,7 @@ export class App {
       action: 'EXECUTED',
       asset,
       direction,
-      entry,
+      entry: displayedEntry,
       stopLoss,
       target,
       rrRatio: rr,
@@ -2202,6 +2205,7 @@ export class App {
         market: this.currentMarket,
         direction: customOrder.direction || 'LONG',
         entry: customOrder.entry,
+        openedAt: customOrder.openedAt,
         stopLoss: customOrder.stopLoss,
         target: customOrder.target,
         positionSize: customOrder.positionSize,
@@ -2976,9 +2980,13 @@ export class App {
   }
 
   async loadDeltaPassbookHistory(force = false) {
-    this.deltaPassbookState ??= { trades: [], fills: [], walletBalance: null, loading: false, error: null, loadedAt: 0 };
+    const owner = this.authManager?.getUser()?.id;
+    if (!this.deltaPassbookState || this.deltaPassbookState.owner !== owner) {
+      this.deltaPassbookState = { owner, trades: [], walletBalance: null, loading: false, error: null, loadedAt: 0 };
+    }
     const state = this.deltaPassbookState;
-    if (!force && state.loadedAt && (Date.now() - state.loadedAt < 5000) && state.trades.length > 0) {
+    if (state.loading) return state;
+    if (!force && state.loadedAt && (Date.now() - state.loadedAt < 5000)) {
       if (this.ui?.currentSaaSPage === 'passbook' && this.ui?.passbookSource === 'delta') {
         this.ui.renderFinancialPassbook();
       }
@@ -2987,26 +2995,32 @@ export class App {
 
     state.loading = true;
     state.error = null;
-    if (this.ui?.passbookSource === 'delta') {
+    if (!state.loadedAt && this.ui?.passbookSource === 'delta') {
       this.ui.renderFinancialPassbook();
     }
 
     try {
       const res = await window.deltaIndiaAdapter.getHistory();
+      if (state !== this.deltaPassbookState || owner !== this.authManager?.getUser()?.id) return;
       const rawFills = Array.isArray(res?.fills) ? res.fills : [];
       const trades = Array.isArray(res?.trades)
         ? res.trades
         : reconstructDeltaTrades({
             fills: rawFills,
-            balances: Number.isFinite(Number(res?.walletBalance))
+            balances: res?.walletBalance != null && Number.isFinite(Number(res.walletBalance))
               ? [{ asset_symbol: 'USD', balance: res.walletBalance }]
               : [],
             defaultLeverage: this.getAutoPilotSettings().leverage
           }).trades;
 
+      const changed = !state.loadedAt || state.lastError || state.walletBalance !== res?.walletBalance ||
+        JSON.stringify(state.trades) !== JSON.stringify(trades);
+      state.needsRender = changed || state.incomplete !== Boolean(res?.incomplete);
+      state.incomplete = Boolean(res?.incomplete);
+      state.lastError = false;
       state.fills = rawFills;
       state.trades = trades;
-      state.walletBalance = Number.isFinite(Number(res?.walletBalance)) ? Number(res.walletBalance) : null;
+      state.walletBalance = res?.walletBalance != null && Number.isFinite(Number(res.walletBalance)) ? Number(res.walletBalance) : null;
       state.loadedAt = Date.now();
       state.error = null;
 
@@ -3014,16 +3028,18 @@ export class App {
       if (walletPill) {
         if (state.walletBalance !== null) {
           walletPill.textContent = `Wallet: $${state.walletBalance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+          if (state.incomplete) walletPill.textContent += ' | Incomplete fill history';
           walletPill.hidden = false;
         } else {
           walletPill.hidden = true;
         }
       }
     } catch (err) {
+      state.lastError = state.needsRender = true;
       state.error = err?.message || 'Could not load Delta India trade history';
     } finally {
       state.loading = false;
-      if (this.ui?.passbookSource === 'delta') {
+      if (state.needsRender && this.ui?.passbookSource === 'delta') {
         this.ui.renderFinancialPassbook();
       }
     }

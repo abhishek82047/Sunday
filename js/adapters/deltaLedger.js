@@ -10,40 +10,20 @@ export function parseDeltaTimestamp(raw) {
   let ms = /^\d+$/.test(str) ? Number(str) : Date.parse(str);
   if (/^\d{16,}$/.test(str)) ms /= 1000;
   else if (/^\d{10}$/.test(str)) ms *= 1000;
-  return Number.isFinite(ms) && ms > 0 ? Math.round(ms) : 0;
+  return Number.isFinite(ms) && ms > 0 ? Math.floor(ms) : 0;
 }
 
-export function splitDeltaFillFee(fill, notional = 0) {
-  const rawComm = Math.abs(Number(fill?.commission ?? fill?.fee ?? 0)) || 0;
-  const role = String(fill?.role || fill?.meta_data?.role || 'taker').toLowerCase();
-  const isMaker = role === 'maker' || fill?.order_type === 'limit_order';
-
-  if (fill?.meta_data?.gst !== undefined && Number.isFinite(Number(fill.meta_data.gst))) {
-    const gst = Math.abs(Number(fill.meta_data.gst));
-    return { brokerage: rawComm, gst, totalFee: +(rawComm + gst).toFixed(6), isMaker };
-  }
-
-  const effRate = Math.abs(Number(fill?.meta_data?.effective_commission_rate || 0));
-  const rateFromNotional = notional > 0 && rawComm > 0 ? (rawComm / notional) : 0;
-  const checkRate = effRate || rateFromNotional;
-
-  // Delta India embeds 18% GST into effective commission rate (0.059% taker / 0.0236% maker vs base 0.05% / 0.02%)
-  const includesGst = checkRate > 0 && (
-    checkRate >= 0.000545 ||
-    (checkRate >= 0.00022 && checkRate <= 0.00026)
-  );
-
-  if (includesGst) {
-    const brokerage = rawComm / 1.18;
-    const gst = rawComm - brokerage;
-    return { brokerage, gst, totalFee: rawComm, isMaker };
-  }
-
-  const gst = rawComm * 0.18;
-  return { brokerage: rawComm, gst, totalFee: rawComm + gst, isMaker };
+export function splitDeltaFillFee(fill) {
+  const meta = fill?.meta_data || {};
+  const isMaker = fill?.role === 'maker';
+  const commission = Number(fill?.commission ?? fill?.fee ?? 0);
+  const gst = Number(meta.gst ?? 0);
+  const charged = Number(meta.total_commission_in_settling_asset ?? (commission + gst));
+  const liquidation = Number(meta.total_liquidation_fee_in_settling_asset ?? 0);
+  return { brokerage: charged - gst + liquidation, gst, totalFee: charged + liquidation, isMaker };
 }
 
-function classifyExitReason(fill, orderMeta, grossPnl, totalCharges) {
+function classifyExitReason(fill, orderMeta) {
   const fillType = String(fill?.fill_type || fill?.reason || '').toLowerCase();
   if (fillType === 'liquidation') {
     return { exitReason: 'LIQUIDATION', forceResult: 'LIQUIDATED' };
@@ -58,8 +38,7 @@ function classifyExitReason(fill, orderMeta, grossPnl, totalCharges) {
   if (orderMeta?.reduce_only) {
     return { exitReason: 'MANUAL' };
   }
-  const net = grossPnl - totalCharges;
-  return { exitReason: net >= 0 ? 'TAKE_PROFIT' : 'STOP_LOSS' };
+  return { exitReason: 'EXCHANGE_CLOSE' };
 }
 
 export function reconstructDeltaTrades({
@@ -95,46 +74,52 @@ export function reconstructDeltaTrades({
     if (sym && lev >= 1 && !leverageBySym.has(sym)) leverageBySym.set(sym, lev);
   }
 
-  // Chronological order (oldest -> newest) for deterministic FIFO lot matching
+  // Chronological order (oldest -> newest) for average-cost position matching
+  const seen = new Set();
   const sortedFills = [...(Array.isArray(fills) ? fills : [])]
+    .reverse() // Delta returns newest first; preserve exchange order for timestamp ties.
+    .filter(f => {
+      if (!f?.id) return true;
+      if (seen.has(f.id)) return false;
+      seen.add(f.id);
+      return true;
+    })
     .map(f => ({ fill: f, ts: parseDeltaTimestamp(f?.created_at) }))
-    .sort((a, b) => (a.ts - b.ts) || String(a.fill?.id || '').localeCompare(String(b.fill?.id || '')));
+    .filter(f => f.ts > 0)
+    .sort((a, b) => a.ts - b.ts || String(a.fill.created_at).localeCompare(String(b.fill.created_at)));
 
   const book = new Map(); // symbol -> active lot accumulator
   const settled = [];
   let seq = 1;
+  let incomplete = false;
 
   const finalizeLot = (symbol, asset, lot, fill, orderMeta, ts, contractValue) => {
-    const totalClosedQty = Math.max(lot.totalQtyClosed, 0);
-    const avgExit = lot.exitWeightedPriceSum > 0 && totalClosedQty > 0
-      ? lot.exitWeightedPriceSum / totalClosedQty
-      : Number(fill?.price || lot.avgEntry);
-
-    const entryFeeUSD = +lot.entryBrokerageSum.toFixed(4);
-    const exitFeeUSD = +lot.exitBrokerageSum.toFixed(4);
-    const brokerageFeeUSD = +(entryFeeUSD + exitFeeUSD).toFixed(4);
-    const gstUSD = +(lot.entryGstSum + lot.exitGstSum).toFixed(4);
-    const totalFeesUSD = +(brokerageFeeUSD + gstUSD).toFixed(4);
-    const grossPnlUSD = +lot.grossPnlSum.toFixed(4);
-    const pnlUSD = +(grossPnlUSD - totalFeesUSD).toFixed(4);
+    const entryFeeUSD = lot.entryBrokerageSum;
+    const exitFeeUSD = lot.exitBrokerageSum;
+    const brokerageFeeUSD = entryFeeUSD + exitFeeUSD;
+    const gstUSD = lot.entryGstSum + lot.exitGstSum;
+    const totalFeesUSD = brokerageFeeUSD + gstUSD;
+    const grossPnlUSD = lot.grossPnlSum;
+    const pnlUSD = grossPnlUSD - totalFeesUSD;
 
     const lev = leverageBySym.get(symbol) || Math.max(1, Number(defaultLeverage) || 20);
-    const notional = lot.avgEntry * (lot.initialQty || totalClosedQty) * contractValue;
+    const notional = lot.avgEntry * lot.initialQty * contractValue;
     const marginUSD = notional > 0 ? +(notional / lev).toFixed(4) : 0;
     const rMultiple = marginUSD > 0 ? +(pnlUSD / marginUSD).toFixed(2) : 0;
 
-    const { exitReason, forceResult } = classifyExitReason(fill, orderMeta, grossPnlUSD, totalFeesUSD);
+    const { exitReason, forceResult } = classifyExitReason(fill, orderMeta);
     const result = forceResult || (pnlUSD > 0 ? 'WIN' : pnlUSD < 0 ? 'LOSS' : 'BREAKEVEN');
 
     settled.push({
-      id: `DLT-${String(fill?.id || fill?.order_id || seq++).slice(0, 12)}-${seq}`,
+      id: `DLT-${fill.id || seq++}`,
+      entryFills: lot.entryFills,
       source: 'delta',
       market: 'Crypto',
       symbol,
       asset,
       direction: lot.direction,
       entry: Number(lot.avgEntry),
-      exitPrice: Number(avgExit),
+      exitPrice: Number(fill.price),
       positionSize: +(lot.initialQty * contractValue).toFixed(6),
       contracts: lot.initialQty,
       leverage: lev,
@@ -171,61 +156,40 @@ export function reconstructDeltaTrades({
     if (!symbol) continue;
 
     const asset = symbol.endsWith('USDT') ? symbol.slice(0, -4) : (symbol.endsWith('USD') ? symbol.slice(0, -3) : symbol);
-    const contractValue = Number(fill.product?.contract_value || prod.contract_value || 1) || 1;
+    const contractValue = Number(fill.product?.contract_value || prod.contract_value ||
+      Number(fill.notional) / (Number(fill.size) * Number(fill.price)));
+    if (!(Number.isFinite(contractValue) && contractValue > 0)) {
+      incomplete = true;
+      book.delete(symbol);
+      continue;
+    }
     const price = Number(fill.price || 0);
     const qty = Math.abs(Number(fill.size || 0));
     if (!(price > 0 && qty > 0)) continue;
 
     const signedQty = side === 'buy' ? qty : -qty;
-    const notional = qty * price * contractValue;
-    const { brokerage, gst, isMaker } = splitDeltaFillFee(fill, notional);
+    const { brokerage, gst, isMaker } = splitDeltaFillFee(fill);
     const orderMeta = ordersById.get(String(fill.order_id || '')) || null;
 
     let pos = book.get(symbol);
     if (!pos || pos.netQty === 0) {
-      // Check if an orphan close happened beyond lookback window with explicit realized_pnl
-      const explicitRealized = fill.realized_pnl != null && Number.isFinite(Number(fill.realized_pnl))
-        ? Number(fill.realized_pnl) : null;
-      if (orderMeta?.reduce_only && explicitRealized !== null) {
-        const impliedDir = side === 'sell' ? 'LONG' : 'SHORT';
-        const impliedEntry = impliedDir === 'LONG'
-          ? Math.max(1e-8, price - explicitRealized / (qty * contractValue))
-          : Math.max(1e-8, price + explicitRealized / (qty * contractValue));
-        const orphanLot = {
-          direction: impliedDir,
-          netQty: 0,
-          avgEntry: impliedEntry,
-          initialQty: qty,
-          openedAt: ts,
-          entryMaker: false,
-          entryBrokerageSum: 0,
-          entryGstSum: 0,
-          exitBrokerageSum: brokerage,
-          exitGstSum: gst,
-          exitWeightedPriceSum: price * qty,
-          totalQtyClosed: qty,
-          grossPnlSum: explicitRealized
-        };
-        finalizeLot(symbol, asset, orphanLot, fill, orderMeta, ts, contractValue);
+      // A history window can start mid-position. Resume once the exchange
+      // reports a flat boundary or the fill opens the entire new position.
+      const after = fill.meta_data?.new_position?.size;
+      if ((after != null && Number(after) !== signedQty) || orderMeta?.reduce_only) {
+        incomplete = true;
         continue;
       }
 
       book.set(symbol, {
         direction: signedQty > 0 ? 'LONG' : 'SHORT',
         netQty: signedQty,
+        entryFills: [{ price, qty, ts }],
         avgEntry: price,
-        initialQty: qty,
         openedAt: ts,
         entryMaker: isMaker,
         entryBrokerage: brokerage,
         entryGst: gst,
-        entryBrokerageSum: 0,
-        entryGstSum: 0,
-        exitBrokerageSum: 0,
-        exitGstSum: 0,
-        exitWeightedPriceSum: 0,
-        totalQtyClosed: 0,
-        grossPnlSum: 0
       });
       continue;
     }
@@ -234,9 +198,9 @@ export function reconstructDeltaTrades({
     if (sameDir) {
       const prevAbs = Math.abs(pos.netQty);
       const nextAbs = prevAbs + qty;
+      pos.entryFills.push({ price, qty, ts });
       pos.avgEntry = (prevAbs * pos.avgEntry + qty * price) / nextAbs;
       pos.netQty += signedQty;
-      pos.initialQty += qty;
       pos.entryBrokerage += brokerage;
       pos.entryGst += gst;
       continue;
@@ -257,50 +221,43 @@ export function reconstructDeltaTrades({
     const closeGstSlice = gst * fillCloseFrac;
 
     const isLong = pos.direction === 'LONG';
-    const rawFillPnl = fill.realized_pnl != null && Number.isFinite(Number(fill.realized_pnl)) && Number(fill.realized_pnl) !== 0
-      ? Number(fill.realized_pnl) * fillCloseFrac
+    const rawFillPnl = fill.realized_pnl != null && Number.isFinite(Number(fill.realized_pnl))
+      ? Number(fill.realized_pnl)
       : (isLong ? (price - pos.avgEntry) : (pos.avgEntry - price)) * closedQty * contractValue;
 
-    pos.entryBrokerageSum += entryBrkSlice;
-    pos.entryGstSum += entryGstSlice;
-    pos.exitBrokerageSum += closeBrkSlice;
-    pos.exitGstSum += closeGstSlice;
-    pos.exitWeightedPriceSum += price * closedQty;
-    pos.totalQtyClosed += closedQty;
-    pos.grossPnlSum += rawFillPnl;
-
+    // Each closing execution has its own time, price and realized settlement.
+    finalizeLot(symbol, asset, {
+      ...pos, initialQty: closedQty,
+      entryFills: pos.entryFills.map(f => ({ ...f, qty: f.qty * lotShare })),
+      entryBrokerageSum: entryBrkSlice, entryGstSum: entryGstSlice,
+      exitBrokerageSum: closeBrkSlice, exitGstSum: closeGstSlice,
+      grossPnlSum: rawFillPnl
+    }, fill, orderMeta, ts, contractValue);
     const remOld = prevAbs - closedQty;
     if (remOld <= 1e-9) {
-      finalizeLot(symbol, asset, pos, fill, orderMeta, ts, contractValue);
       const excessQty = qty - closedQty;
       if (excessQty > 1e-9) {
         const flipFrac = excessQty / qty;
         book.set(symbol, {
           direction: signedQty > 0 ? 'LONG' : 'SHORT',
           netQty: signedQty > 0 ? excessQty : -excessQty,
+          entryFills: [{ price, qty: excessQty, ts }],
           avgEntry: price,
-          initialQty: excessQty,
           openedAt: ts,
           entryMaker: isMaker,
           entryBrokerage: brokerage * flipFrac,
           entryGst: gst * flipFrac,
-          entryBrokerageSum: 0,
-          entryGstSum: 0,
-          exitBrokerageSum: 0,
-          exitGstSum: 0,
-          exitWeightedPriceSum: 0,
-          totalQtyClosed: 0,
-          grossPnlSum: 0
         });
       } else {
         book.delete(symbol);
       }
     } else {
+      for (const leg of pos.entryFills) leg.qty *= 1 - lotShare;
       pos.netQty = isLong ? remOld : -remOld;
     }
   }
 
-  // Reverse chronologically (newest first) & attach real Delta running balance
+  // The current wallet includes funding and transfers as well as fills.
   settled.sort((a, b) => (b.closedAt - a.closedAt));
 
   const usdWallet = (Array.isArray(balances) ? balances : []).find(
@@ -310,16 +267,9 @@ export function reconstructDeltaTrades({
     ? Number(usdWallet.balance)
     : null;
 
-  if (walletBalance !== null) {
-    let running = walletBalance;
-    for (const trade of settled) {
-      trade.postTradeBalance = +running.toFixed(2);
-      running = +(running - Number(trade.pnlUSD || 0)).toFixed(2);
-    }
-  }
-
   return {
     trades: settled,
+    incomplete,
     walletBalance
   };
 }

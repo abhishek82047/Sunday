@@ -5088,8 +5088,13 @@ export class TerminalUI {
       const openedMs = hasOpenedAt ? Math.min(closedMs, safeTradeTimeMs(trade.openedAt)) : null;
       const diffMs = openedMs !== null ? (closedMs - openedMs) : null;
       const hasDistinctClose = diffMs !== null && diffMs >= 1000;
-      const entryTimeLabel = openedMs ? formatDateTime(openedMs) : '—';
-      const exitTimeLabel = hasDistinctClose || !hasOpenedAt ? formatDateTime(closedMs) : '—';
+      const deltaTrade = trade.source === 'delta';
+      const fillTime = ms => new Date(ms).toLocaleString('en-IN', {
+        timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric',
+        hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
+      }) + ' IST';
+      const entryTimeLabel = deltaTrade && openedMs ? fillTime(openedMs) : openedMs ? formatDateTime(openedMs) : '—';
+      const exitTimeLabel = deltaTrade ? fillTime(trade.closedAt) : hasDistinctClose || !hasOpenedAt ? formatDateTime(closedMs) : '—';
       const durationLabel = hasDistinctClose ? formatDuration(diffMs) : '—';
 
       let dividerHtml = '';
@@ -5125,8 +5130,8 @@ export class TerminalUI {
       
       const entryFee = Number(trade.entryFeeUSD || 0);
       const exitFee = Number(trade.exitFeeUSD || 0);
-      const brokerage = Number(trade.brokerageFeeUSD || (trade.totalFeesUSD ? +(trade.totalFeesUSD / 1.18).toFixed(2) : 0));
-      const gst = Number(trade.gstUSD || (trade.totalFeesUSD ? +(trade.totalFeesUSD - brokerage).toFixed(2) : 0));
+      const brokerage = Number(trade.brokerageFeeUSD ?? (trade.totalFeesUSD ? +(trade.totalFeesUSD / 1.18).toFixed(2) : 0));
+      const gst = Number(trade.gstUSD ?? (trade.totalFeesUSD ? +(trade.totalFeesUSD - brokerage).toFixed(2) : 0));
       const totalCharges = Number(trade.totalChargesUSD || trade.totalFeesUSD || +(brokerage + gst).toFixed(2));
       const gross = trade.grossPnlUSD !== undefined ? Number(trade.grossPnlUSD) : +(netPnl + totalCharges).toFixed(2);
       const isGrossProfit = gross > 0;
@@ -5138,7 +5143,9 @@ export class TerminalUI {
       const isTP = trade.result === 'WIN' || trade.exitReason === 'TAKE_PROFIT' || trade.closeReason === 'TAKE_PROFIT' || trade.exitReason === 'WIN' || trade.closeReason === 'WIN';
 
       let reasonLabel;
-      if (trade.exitReason === 'REVERSAL_EXIT') {
+      if (trade.exitReason === 'EXCHANGE_CLOSE') {
+        reasonLabel = 'Delta execution';
+      } else if (trade.exitReason === 'REVERSAL_EXIT') {
         reasonLabel = 'Reversal exit (5m structure break)';
       } else if (isManual) {
         reasonLabel = isNetProfit ? '✋ Manual Close (Profit)' : isLoss ? '✋ Manual Close (Loss)' : '✋ Manual Close';
@@ -5186,14 +5193,17 @@ export class TerminalUI {
 
           <!-- Expandable Itemized Tax & Charges Receipt Drawer -->
           <div class="passbook-receipt-drawer">
+            ${deltaTrade ? `<a href="https://www.tradingview.com/chart/?symbol=DELTAIN%3A${encodeURIComponent(trade.symbol)}.P" target="_blank" rel="noopener noreferrer">View Delta perpetual chart</a>` : ''}
+            ${deltaTrade && trade.entryFills?.length > 1 ? `<div class="receipt-meta-cell"><span class="meta-lbl">Entry fills · contracts allocated to this exit</span>
+              ${trade.entryFills.map(f => `<div>${fillTime(f.ts)} · $${Number(f.price)} · ${Number(Number(f.qty).toPrecision(10))}</div>`).join('')}</div>` : ''}
             <div class="receipt-trade-meta-grid">
               <div class="receipt-meta-cell">
-                <span class="meta-lbl">Entry Price</span>
-                <span class="meta-val">${trade.entry ? this.formatPrice(trade.entry, '$') : '—'}</span>
+                <span class="meta-lbl">${deltaTrade && trade.entryFills?.length > 1 ? 'Average Entry' : 'Entry Price'}</span>
+                <span class="meta-val">${deltaTrade && trade.entry ? '$' + Number(trade.entry) : trade.entry ? this.formatPrice(trade.entry, '$') : '—'}</span>
               </div>
               <div class="receipt-meta-cell">
                 <span class="meta-lbl">Exit Price</span>
-                <span class="meta-val">${trade.exitPrice || trade.entry ? this.formatPrice(trade.exitPrice || trade.entry, '$') : '—'}</span>
+                <span class="meta-val">${deltaTrade && trade.exitPrice ? '$' + Number(trade.exitPrice) : trade.exitPrice || trade.entry ? this.formatPrice(trade.exitPrice || trade.entry, '$') : '—'}</span>
               </div>
               <div class="receipt-meta-cell">
                 <span class="meta-lbl">Position Size</span>
@@ -5252,7 +5262,7 @@ export class TerminalUI {
                 <span class="val">-${this.formatMoney(Math.abs(brokerage), { locale: false })}</span>
               </div>
               <div class="receipt-line tax-line">
-                <span>• 18% GST on Exchange Brokerage (Central + State GST)</span>
+                <span>${deltaTrade ? 'GST separately reported by Delta' : '• 18% GST on Exchange Brokerage (Central + State GST)'}</span>
                 <span class="val">-${this.formatMoney(Math.abs(gst), { locale: false })}</span>
               </div>
               <div class="receipt-divider"></div>
@@ -5261,7 +5271,7 @@ export class TerminalUI {
                 <span class="val text-bearish">-${this.formatMoney(Math.abs(totalCharges), { locale: false })}</span>
               </div>
               <div class="receipt-line total-line">
-                <span>Net Credited to Trading Account</span>
+                <span>${deltaTrade ? 'Realized trading PnL after fill fees' : 'Net Credited to Trading Account'}</span>
                 <span class="val ${isNetProfit ? 'text-bullish' : isLoss ? 'text-bearish' : ''}">${formattedAmount}</span>
               </div>
             </div>

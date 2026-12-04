@@ -186,6 +186,9 @@ export class ChartManager {
     let symbol = majorCoinbaseUsd.includes(cleanAsset)
       ? `COINBASE:${cleanAsset}USD`
       : (cleanAsset === 'BNB' ? 'BINANCE:BNBUSD' : `CRYPTO:${cleanAsset}USD`);
+    if (this.currentMarket === 'Crypto' && ['delta', 'both'].includes(window.deltaIndiaAdapter?.getActiveTarget())) {
+      symbol = `DELTAIN:${cleanAsset}USD.P`;
+    }
     // Default to Indian Standard Time (IST / Asia/Kolkata) matching Delta Exchange and local clock
     let timezone = "Asia/Kolkata";
 

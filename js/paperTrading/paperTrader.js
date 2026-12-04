@@ -382,7 +382,7 @@ export class PaperTrader {
       historicalContext,
       eventRisk,
       aiReasoning,
-      openedAt: Date.now()
+      openedAt: tradeData.openedAt || Date.now()
     };
 
     this.openPositions.push(newPosition);
